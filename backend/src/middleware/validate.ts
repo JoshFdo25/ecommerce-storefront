@@ -24,7 +24,8 @@ export const validateQuery = (schema: ZodSchema) => {
     return (req: Request, res: Response, next: NextFunction) => {
         try {
             const parsedQuery = schema.parse(req.query);
-            req.query = parsedQuery;
+            Object.keys(req.query).forEach(key => delete req.query[key as keyof typeof req.query]);
+            Object.assign(req.query, parsedQuery);
             next();
         } catch (error) {
             if (error instanceof ZodError) {
@@ -33,7 +34,8 @@ export const validateQuery = (schema: ZodSchema) => {
                     details: error.errors
                 });
             }
-            return res.status(500).json({ error: 'Internal Server Error' });
+            console.error("validateQuery error:", error);
+            return res.status(500).json({ error: 'Internal Server Error from validateQuery', details: error instanceof Error ? error.message : String(error) });
         }
     };
 };

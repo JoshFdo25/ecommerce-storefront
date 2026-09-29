@@ -27,9 +27,13 @@ export const useAuthStore = create<AuthState>()(
       updateUser: (data) => set((state) => ({ user: state.user ? { ...state.user, ...data } : null })),
       logout: async () => {
         try {
-          await apiClient.post('/auth/logout');
+          const state = useAuthStore.getState();
+          if (state.isAuthenticated) {
+            await apiClient.post('/auth/logout');
+          }
         } catch (error) {
-          console.error('Logout failed on backend:', error);
+          // Backend logout might fail if the token is already expired/missing.
+          // This is expected and not an actionable error, so we swallow it quietly.
         } finally {
           set({ isAuthenticated: false, user: null });
         }

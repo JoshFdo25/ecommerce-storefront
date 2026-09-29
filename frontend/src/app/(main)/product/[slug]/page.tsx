@@ -22,7 +22,7 @@ interface PageProps {
 // Fetch function to get product by slug directly from Node.js backend
 async function getProduct(slug: string) {
   try {
-    const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/catalog/products/${slug}`, {
+    const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/catalog/products/${encodeURIComponent(slug)}`, {
       next: { revalidate: 60 }, // ISR: Revalidate every 60 seconds
     });
     

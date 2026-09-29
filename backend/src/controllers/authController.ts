@@ -163,6 +163,8 @@ export const login = async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'Invalid credentials' });
         }
 
+        const [profile] = await db.select().from(userProfiles).where(eq(userProfiles.userId, user.id)).limit(1);
+
         const isValidPassword = await bcrypt.compare(password, user.passwordHash);
         if (!isValidPassword) {
             return res.status(401).json({ error: 'Invalid credentials' });
@@ -214,7 +216,17 @@ export const login = async (req: Request, res: Response) => {
         }
 
         setAuthCookies(res, accessToken, refreshToken);
-        return res.json({ accessToken, refreshToken, user: { id: user.id, role: user.role } });
+        return res.json({ 
+            accessToken, 
+            refreshToken, 
+            user: { 
+                id: user.id, 
+                role: user.role,
+                firstName: profile?.firstName,
+                lastName: profile?.lastName,
+                avatarUrl: profile?.avatarUrl
+            } 
+        });
     } catch (error) {
         console.error('Login Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
@@ -249,6 +261,8 @@ export const refresh = async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'User not found or deleted' });
         }
 
+        const [profile] = await db.select().from(userProfiles).where(eq(userProfiles.userId, user.id)).limit(1);
+
         const newTokens = generateTokens(user);
 
         // Rotate token
@@ -256,7 +270,17 @@ export const refresh = async (req: Request, res: Response) => {
         await redisClient.set(`refresh_token:${user.id}`, newHashedToken, 'EX', 1209600);
 
         setAuthCookies(res, newTokens.accessToken, newTokens.refreshToken);
-        return res.json({ accessToken: newTokens.accessToken, refreshToken: newTokens.refreshToken });
+        return res.json({ 
+            accessToken: newTokens.accessToken, 
+            refreshToken: newTokens.refreshToken,
+            user: { 
+                id: user.id, 
+                role: user.role,
+                firstName: profile?.firstName,
+                lastName: profile?.lastName,
+                avatarUrl: profile?.avatarUrl
+            }
+        });
     } catch (error) {
         console.error('Refresh Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
@@ -340,6 +364,62 @@ export const logout = async (req: Request, res: Response) => {
         return res.json({ message: 'Logged out successfully' });
     } catch (error) {
         console.error('Logout Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+export const acceptInvite = async (req: Request, res: Response) => {
+    try {
+        const { token, password, firstName, lastName } = req.body;
+
+        const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
+        const inviteDataStr = await redisClient.get(`invite_token:${hashedToken}`);
+
+        if (!inviteDataStr) {
+            return res.status(400).json({ error: 'Invalid or expired invite token' });
+        }
+
+        const inviteData = JSON.parse(inviteDataStr);
+        const { email, role } = inviteData;
+
+        // Check if user already exists
+        const existingUser = await db.select().from(users).where(eq(users.email, email)).limit(1);
+        if (existingUser.length > 0) {
+            return res.status(409).json({ error: 'User already exists' });
+        }
+
+        const passwordHash = await bcrypt.hash(password, 12);
+
+        // Transaction to create User and Profile
+        const newUser = await db.transaction(async (tx) => {
+            const [user] = await tx.insert(users).values({ 
+                email, 
+                passwordHash,
+                role
+            }).returning({ id: users.id, role: users.role });
+
+            await tx.insert(userProfiles).values({
+                userId: user.id,
+                firstName: firstName || null,
+                lastName: lastName || null,
+            });
+
+            return user;
+        });
+
+        // Delete invite token
+        await redisClient.del(`invite_token:${hashedToken}`);
+
+        const { accessToken, refreshToken } = generateTokens(newUser);
+
+        // Hash refresh token for storage
+        const hashedRefreshToken = crypto.createHash('sha256').update(refreshToken).digest('hex');
+        await redisClient.set(`refresh_token:${newUser.id}`, hashedRefreshToken, 'EX', 1209600); // 14 days
+
+        setAuthCookies(res, accessToken, refreshToken);
+        return res.status(201).json({ accessToken, refreshToken, user: newUser });
+    } catch (error) {
+        console.error('Accept Invite Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
 };

@@ -69,9 +69,13 @@ function LoginContent() {
       setAuth(response.data.user);
       
       // Prevent Open Redirect attacks by ensuring the callbackUrl is a relative path
-      const safeCallbackUrl = (callbackUrl && callbackUrl.startsWith('/') && !callbackUrl.startsWith('//')) 
+      let safeCallbackUrl = (callbackUrl && callbackUrl.startsWith('/') && !callbackUrl.startsWith('//')) 
         ? callbackUrl 
         : '/';
+        
+      if (!callbackUrl && (response.data.user.role === 'admin' || response.data.user.role === 'manager')) {
+        safeCallbackUrl = '/dashboard';
+      }
         
       // Use window.location.href to force a hard navigation.
       // This bypasses the Next.js client-side router cache, ensuring that the 

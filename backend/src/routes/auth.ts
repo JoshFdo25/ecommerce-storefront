@@ -1,9 +1,9 @@
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
-import { register, login, refresh, forgotPassword, resetPassword, verifyEmail, logout } from '../controllers/authController';
+import { register, login, refresh, forgotPassword, resetPassword, verifyEmail, logout, acceptInvite } from '../controllers/authController';
 import { validateRequest } from '../middleware/validate';
 import { requireAuth } from '../middleware/auth';
-import { RegisterSchema, LoginSchema, ForgotPasswordSchema, ResetPasswordSchema, VerifyEmailSchema } from '../schemas';
+import { RegisterSchema, LoginSchema, ForgotPasswordSchema, ResetPasswordSchema, VerifyEmailSchema, AcceptInviteSchema } from '../schemas';
 
 const router = Router();
 
@@ -22,6 +22,7 @@ router.post('/verify-email', validateRequest(VerifyEmailSchema), verifyEmail);
 router.post('/refresh', refresh);
 router.post('/forgot-password', validateRequest(ForgotPasswordSchema), forgotPassword);
 router.post('/reset-password', validateRequest(ResetPasswordSchema), resetPassword);
+router.post('/accept-invite', validateRequest(AcceptInviteSchema), acceptInvite);
 router.post('/logout', requireAuth(), logout);
 
 export default router;

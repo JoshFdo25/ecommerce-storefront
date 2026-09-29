@@ -18,6 +18,8 @@ export const metadata: Metadata = {
 };
 
 import { Toaster } from "../components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ReactQueryProvider } from "@/components/ReactQueryProvider";
 
 export default function RootLayout({
   children,
@@ -31,8 +33,12 @@ export default function RootLayout({
       suppressHydrationWarning
     >
       <body className="min-h-full flex flex-col">
-        {children}
-        <Toaster />
+        <ReactQueryProvider>
+          <TooltipProvider>
+            {children}
+            <Toaster />
+          </TooltipProvider>
+        </ReactQueryProvider>
       </body>
     </html>
   );

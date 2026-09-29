@@ -75,8 +75,22 @@ export const CheckoutSchema = z.object({
 export const SearchQuerySchema = z.object({
     q: z.string().optional().default(""), // search query string
     limit: z.coerce.number().int().min(1).max(100).optional().default(20),
-    offset: z.coerce.number().int().min(0).optional().default(0),
+    cursor: z.string().optional(),
     categoryId: z.string().uuid().optional(),
+    categorySlug: z.string().optional(),
     minPrice: z.coerce.number().int().min(0).optional(),
     maxPrice: z.coerce.number().int().min(0).optional(),
+    attributes: z.string().optional(), // Expected as JSON string
+}).strict();
+
+export const AcceptInviteSchema = z.object({
+    token: z.string(),
+    password: z.string()
+        .min(8, "Password must be at least 8 characters long")
+        .regex(/[a-z]/, "Password must contain at least one lowercase letter")
+        .regex(/[A-Z]/, "Password must contain at least one uppercase letter")
+        .regex(/[0-9]/, "Password must contain at least one number")
+        .regex(/[^a-zA-Z0-9]/, "Password must contain at least one special character"),
+    firstName: z.string().max(100).optional(),
+    lastName: z.string().max(100).optional(),
 }).strict();

@@ -1,9 +1,15 @@
-import { pgTable, pgEnum, uuid, varchar, text, boolean, timestamp, integer, bigint, jsonb, unique } from "drizzle-orm/pg-core";
+import { pgTable, pgEnum, uuid, varchar, text, boolean, timestamp, integer, bigint, jsonb, unique, customType, index } from "drizzle-orm/pg-core";
 import { relations } from "drizzle-orm";
 
 export const userRoleEnum = pgEnum('user_role', ['guest', 'customer', 'manager', 'admin']);
 export const orderStatusEnum = pgEnum('order_status', ['pending', 'processing', 'shipped', 'delivered', 'cancelled']);
 export const reservationStatusEnum = pgEnum('reservation_status', ['reserved', 'sold', 'released']);
+
+const tsvectorType = customType<{ data: string }>({
+    dataType() {
+        return 'tsvector';
+    },
+});
 
 export const users = pgTable('users', {
     id: uuid('id').primaryKey().defaultRandom(),
@@ -47,7 +53,12 @@ export const products = pgTable('products', {
     images: jsonb('images'),
     isActive: boolean('is_active').default(true),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
-});
+    searchVector: tsvectorType('search_vector'),
+}, (t) => ({
+    searchVectorIdx: index('search_vector_idx').using('gin', t.searchVector),
+    nameTrgmIdx: index('name_trgm_idx').using('gin', t.name), // Requires manual gin_trgm_ops
+    attributesIdx: index('attributes_idx').using('gin', t.attributes), // Requires manual jsonb_path_ops
+}));
 
 export const cartItems = pgTable('cart_items', {
     id: uuid('id').primaryKey().defaultRandom(),
