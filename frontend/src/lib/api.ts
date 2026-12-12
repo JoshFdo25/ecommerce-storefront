@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { useAuthStore } from '@/store/auth';
+import { useStaffAuthStore } from '@/store/staffAuth';
 
 export const apiClient = axios.create({
   baseURL: process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000/api/v1',
@@ -9,19 +10,45 @@ export const apiClient = axios.create({
   },
 });
 
-let isRefreshing = false;
-let failedQueue: any[] = [];
+let isRefreshingCustomer = false;
+let isRefreshingStaff = false;
+let failedCustomerQueue: any[] = [];
+let failedStaffQueue: any[] = [];
 
-const processQueue = (error: any, token: string | null = null) => {
-  failedQueue.forEach((prom) => {
+const processQueue = (queue: any[], error: any, token: string | null = null) => {
+  queue.forEach((prom) => {
     if (error) {
       prom.reject(error);
     } else {
       prom.resolve(token);
     }
   });
+};
 
-  failedQueue = [];
+const AUTH_INTERCEPTOR_EXCLUDED_PATHS = new Set([
+  '/auth/refresh',
+  '/auth/login',
+  '/auth/logout',
+  '/admin/auth/refresh',
+  '/admin/auth/login',
+  '/admin/auth/logout',
+  '/staff/auth/refresh',
+  '/staff/auth/login',
+  '/staff/auth/logout',
+]);
+
+const isAuthExcludedRequest = (url?: string): boolean => {
+  if (!url) return false;
+  let normalized = url.split('?')[0].replace(/\/+$/, '');
+  const apiPrefix = '/api/v1';
+  const apiIdx = normalized.indexOf(apiPrefix);
+  if (apiIdx !== -1) {
+    normalized = normalized.slice(apiIdx + apiPrefix.length);
+  }
+  if (!normalized.startsWith('/')) {
+    normalized = '/' + normalized;
+  }
+  return AUTH_INTERCEPTOR_EXCLUDED_PATHS.has(normalized);
 };
 
 apiClient.interceptors.response.use(
@@ -29,52 +56,130 @@ apiClient.interceptors.response.use(
   async (error) => {
     const originalRequest = error.config;
 
-    // Avoid infinite loop if refresh token itself fails, or if login fails
-    if (originalRequest.url === '/auth/refresh' || originalRequest.url === '/auth/login') {
+    // Avoid infinite loops if login, logout, or refresh itself returns 401
+    if (!originalRequest || isAuthExcludedRequest(originalRequest.url)) {
       return Promise.reject(error);
     }
 
     if (error.response?.status === 401 && !originalRequest._retry) {
-      if (isRefreshing) {
-        return new Promise(function (resolve, reject) {
-          failedQueue.push({ resolve, reject });
-        })
-          .then((token) => {
-            if (token) {
-              originalRequest.headers['Authorization'] = 'Bearer ' + token;
-            }
-            return apiClient(originalRequest);
+      const reqUrl = originalRequest.url || '';
+      const errorMessage = error.response?.data?.error;
+      const isStaffError = typeof errorMessage === 'string' && /staff/i.test(errorMessage);
+      
+      const isStaffEndpoint = 
+        reqUrl.startsWith('/admin') || 
+        reqUrl.includes('/admin/') || 
+        reqUrl.startsWith('/staff') || 
+        reqUrl.includes('/staff/') || 
+        reqUrl.startsWith('/catalog/admin') ||
+        reqUrl.includes('/catalog/products') ||
+        reqUrl.includes('/catalog/categories') ||
+        (reqUrl.includes('/products/') && originalRequest.method !== 'get');
+
+      const isStaffContext = typeof window !== 'undefined' && (
+        window.location.pathname.startsWith('/staff') || 
+        window.location.pathname.startsWith('/dashboard')
+      );
+
+      const isStaffRequest = isStaffError || isStaffEndpoint || isStaffContext;
+
+      if (isStaffRequest) {
+        if (isRefreshingStaff) {
+          return new Promise((resolve, reject) => {
+            failedStaffQueue.push({ resolve, reject });
           })
-          .catch((err) => {
-            return Promise.reject(err);
-          });
-      }
-
-      originalRequest._retry = true;
-      isRefreshing = true;
-
-      try {
-        const { data } = await apiClient.post('/auth/refresh');
-        
-        // Update authorization header with the new access token
-        // even though we rely primarily on HttpOnly cookies, 
-        // the dual-transport setup means we might set it if useful
-        if (data.accessToken) {
-          apiClient.defaults.headers.common['Authorization'] = 'Bearer ' + data.accessToken;
-          originalRequest.headers['Authorization'] = 'Bearer ' + data.accessToken;
+            .then((token) => {
+              originalRequest._retry = true;
+              if (token) {
+                originalRequest.headers['Authorization'] = 'Bearer ' + token;
+              } else if (originalRequest.headers?.['Authorization']) {
+                delete originalRequest.headers['Authorization'];
+              }
+              return apiClient(originalRequest);
+            })
+            .catch((err) => Promise.reject(err));
         }
 
-        processQueue(null, data.accessToken);
-        
-        return apiClient(originalRequest);
-      } catch (err) {
-        processQueue(err, null);
-        // Dispatch logout event and redirect to login
-        useAuthStore.getState().logout();
-        window.location.href = '/login';
-        return Promise.reject(err);
-      } finally {
-        isRefreshing = false;
+        originalRequest._retry = true;
+        isRefreshingStaff = true;
+
+        try {
+          const { data } = await apiClient.post('/admin/auth/refresh');
+          if (data.accessToken) {
+            originalRequest.headers['Authorization'] = 'Bearer ' + data.accessToken;
+          } else if (originalRequest.headers?.['Authorization']) {
+            delete originalRequest.headers['Authorization'];
+          }
+          if (data.staff) {
+            useAuthStore.getState().setAuth(null);
+            useStaffAuthStore.getState().setStaff(data.staff);
+          }
+          processQueue(failedStaffQueue, null, data.accessToken ?? null);
+          failedStaffQueue = [];
+          return apiClient(originalRequest);
+        } catch (err) {
+          processQueue(failedStaffQueue, err, null);
+          failedStaffQueue = [];
+          await useStaffAuthStore.getState().logout();
+          if (typeof window !== 'undefined' && (
+            window.location.pathname.startsWith('/staff') || 
+            window.location.pathname.startsWith('/dashboard')
+          )) {
+            window.location.href = '/staff/login';
+          }
+          return Promise.reject(err);
+        } finally {
+          isRefreshingStaff = false;
+        }
+      } else {
+        // Customer Request
+        if (isRefreshingCustomer) {
+          return new Promise((resolve, reject) => {
+            failedCustomerQueue.push({ resolve, reject });
+          })
+            .then((token) => {
+              originalRequest._retry = true;
+              if (token) {
+                originalRequest.headers['Authorization'] = 'Bearer ' + token;
+              } else if (originalRequest.headers?.['Authorization']) {
+                delete originalRequest.headers['Authorization'];
+              }
+              return apiClient(originalRequest);
+            })
+            .catch((err) => Promise.reject(err));
+        }
+
+        originalRequest._retry = true;
+        isRefreshingCustomer = true;
+
+        try {
+          const guestSessionId = typeof window !== 'undefined' ? localStorage.getItem('guest_session_id') : null;
+          const { data } = await apiClient.post('/auth/refresh', {
+            guestSessionId: guestSessionId || undefined,
+          });
+          if (data.accessToken) {
+            originalRequest.headers['Authorization'] = 'Bearer ' + data.accessToken;
+          } else if (originalRequest.headers?.['Authorization']) {
+            delete originalRequest.headers['Authorization'];
+          }
+          if (data.user) {
+            useStaffAuthStore.getState().setStaff(null);
+            useAuthStore.getState().setAuth(data.user);
+          }
+          processQueue(failedCustomerQueue, null, data.accessToken ?? null);
+          failedCustomerQueue = [];
+          return apiClient(originalRequest);
+        } catch (err) {
+          processQueue(failedCustomerQueue, err, null);
+          failedCustomerQueue = [];
+          await useAuthStore.getState().logout();
+          if (typeof window !== 'undefined' && window.location.pathname.startsWith('/profile')) {
+            window.location.href = '/login';
+          }
+          return Promise.reject(err);
+        } finally {
+          isRefreshingCustomer = false;
+        }
       }
     }
 

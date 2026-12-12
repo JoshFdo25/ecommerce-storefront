@@ -12,6 +12,7 @@ if (!process.env.REDIS_URL) {
 export const redisClient = new Redis(process.env.REDIS_URL, {
     maxRetriesPerRequest: 3,
     enableAutoPipelining: true,
+    keepAlive: 10000,
 });
 
 redisClient.on('error', (err) => {

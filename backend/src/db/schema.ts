@@ -1,7 +1,7 @@
 import { pgTable, pgEnum, uuid, varchar, text, boolean, timestamp, integer, bigint, jsonb, unique, customType, index } from "drizzle-orm/pg-core";
 import { relations } from "drizzle-orm";
 
-export const userRoleEnum = pgEnum('user_role', ['guest', 'customer', 'manager', 'admin']);
+export const staffRoleEnum = pgEnum('staff_role', ['manager', 'admin']);
 export const orderStatusEnum = pgEnum('order_status', ['pending', 'processing', 'shipped', 'delivered', 'cancelled']);
 export const reservationStatusEnum = pgEnum('reservation_status', ['reserved', 'sold', 'released']);
 
@@ -11,26 +11,40 @@ const tsvectorType = customType<{ data: string }>({
     },
 });
 
-export const users = pgTable('users', {
+export const staffUsers = pgTable('staff_users', {
     id: uuid('id').primaryKey().defaultRandom(),
     email: varchar('email', { length: 255 }).unique().notNull(),
     passwordHash: varchar('password_hash', { length: 255 }).notNull(),
-    role: userRoleEnum('role').default('customer'),
-    isDeleted: boolean('is_deleted').default(false),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow(),
+    role: staffRoleEnum('role').default('manager').notNull(),
+    permissions: jsonb('permissions').$type<string[]>().default([]).notNull(),
+    firstName: varchar('first_name', { length: 100 }),
+    lastName: varchar('last_name', { length: 100 }),
+    avatarUrl: varchar('avatar_url', { length: 255 }),
+    isActive: boolean('is_active').default(true).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
-export const userProfiles = pgTable('user_profiles', {
+export const customers = pgTable('customers', {
     id: uuid('id').primaryKey().defaultRandom(),
-    userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull().unique(),
+    email: varchar('email', { length: 255 }).unique().notNull(),
+    passwordHash: varchar('password_hash', { length: 255 }).notNull(),
+    isActive: boolean('is_active').default(true).notNull(),
+    isDeleted: boolean('is_deleted').default(false).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const customerProfiles = pgTable('customer_profiles', {
+    id: uuid('id').primaryKey().defaultRandom(),
+    customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'cascade' }).notNull().unique(),
     firstName: varchar('first_name', { length: 100 }),
     lastName: varchar('last_name', { length: 100 }),
     phone: varchar('phone', { length: 50 }),
     avatarUrl: varchar('avatar_url', { length: 255 }),
     shippingAddress: jsonb('shipping_address'), // Array of addresses
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
 export const categories = pgTable('categories', {
@@ -38,7 +52,8 @@ export const categories = pgTable('categories', {
     name: varchar('name', { length: 100 }).notNull(),
     slug: varchar('slug', { length: 100 }).unique().notNull(),
     parentId: uuid('parent_id'),
-    imageUrl: varchar('image_url', { length: 255 })
+    imageUrl: varchar('image_url', { length: 255 }),
+    attributeTemplate: jsonb('attribute_template').default([])
 });
 
 export const products = pgTable('products', {
@@ -49,36 +64,43 @@ export const products = pgTable('products', {
     description: text('description'),
     price: bigint('price', { mode: 'number' }).notNull(), // Minor units (cents), must be >= 0
     stockQuantity: integer('stock_quantity').default(0), // Must be >= 0
+    maxPerOrder: integer('max_per_order'),
     attributes: jsonb('attributes'),
     images: jsonb('images'),
     isActive: boolean('is_active').default(true),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
     searchVector: tsvectorType('search_vector'),
 }, (t) => ({
+    categoryIdIdx: index('products_category_id_idx').on(t.categoryId),
     searchVectorIdx: index('search_vector_idx').using('gin', t.searchVector),
     nameTrgmIdx: index('name_trgm_idx').using('gin', t.name), // Requires manual gin_trgm_ops
+    priceIdIdx: index('price_id_idx').on(t.price, t.id),
+    createdAtIdIdx: index('created_at_id_idx').on(t.createdAt, t.id),
     attributesIdx: index('attributes_idx').using('gin', t.attributes), // Requires manual jsonb_path_ops
 }));
 
 export const cartItems = pgTable('cart_items', {
     id: uuid('id').primaryKey().defaultRandom(),
-    userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }).notNull(),
+    customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'cascade' }).notNull(),
     productId: uuid('product_id').references(() => products.id, { onDelete: 'cascade' }).notNull(),
     quantity: integer('quantity').notNull().default(1), // Must be > 0
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
-    unq: unique().on(t.userId, t.productId)
+    unq: unique('cart_items_customer_id_product_id_unique').on(t.customerId, t.productId),
+    productIdIdx: index('idx_cart_items_product_id').on(t.productId),
 }));
 
 export const orders = pgTable('orders', {
     id: uuid('id').primaryKey().defaultRandom(),
-    userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+    customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'set null' }),
     stripePaymentIntentId: varchar('stripe_payment_intent_id', { length: 255 }).unique(),
-    status: orderStatusEnum('status').default('pending'),
+    status: orderStatusEnum('status').default('pending').notNull(),
     totalAmount: bigint('total_amount', { mode: 'number' }).notNull(), // Must be >= 0
     shippingAddress: jsonb('shipping_address').notNull(),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
-});
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+    customerIdIdx: index('idx_orders_customer_id').on(t.customerId),
+}));
 
 export const orderItems = pgTable('order_items', {
     id: uuid('id').primaryKey().defaultRandom(),
@@ -88,7 +110,10 @@ export const orderItems = pgTable('order_items', {
     quantity: integer('quantity').notNull(), // Must be > 0
     priceAtPurchase: bigint('price_at_purchase', { mode: 'number' }).notNull(), // Must be >= 0
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
-});
+}, (t) => ({
+    orderIdIdx: index('idx_order_items_order_id').on(t.orderId),
+    productIdIdx: index('idx_order_items_product_id').on(t.productId),
+}));
 
 export const stripeEvents = pgTable('stripe_events', {
     id: varchar('id', { length: 255 }).primaryKey(),
@@ -99,29 +124,60 @@ export const stripeEvents = pgTable('stripe_events', {
 
 export const inventoryReservations = pgTable('inventory_reservations', {
     id: uuid('id').primaryKey().defaultRandom(),
-    userId: uuid('user_id').references(() => users.id),
-    productId: uuid('product_id').references(() => products.id),
+    customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'set null' }),
+    productId: uuid('product_id').references(() => products.id).notNull(),
     quantity: integer('quantity').notNull(), // Must be > 0
-    status: reservationStatusEnum('status').default('reserved'),
+    status: reservationStatusEnum('status').default('reserved').notNull(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
-});
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+    customerIdIdx: index('idx_inventory_reservations_customer_id').on(t.customerId),
+    productIdIdx: index('idx_inventory_reservations_product_id').on(t.productId),
+}));
+
+export const staffAuditLogs = pgTable('staff_audit_logs', {
+    id: uuid('id').primaryKey().defaultRandom(),
+    actorStaffId: uuid('actor_staff_id').references(() => staffUsers.id, { onDelete: 'set null' }),
+    actorEmail: varchar('actor_email', { length: 255 }),
+    action: varchar('action', { length: 100 }).notNull(),
+    targetType: varchar('target_type', { length: 50 }),
+    targetId: varchar('target_id', { length: 255 }),
+    ipAddress: varchar('ip_address', { length: 64 }),
+    userAgent: text('user_agent'),
+    metadata: jsonb('metadata').$type<Record<string, unknown>>().default({}).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+    createdAtIdx: index('idx_staff_audit_logs_created_at').on(t.createdAt),
+    actorStaffIdIdx: index('idx_staff_audit_logs_actor_staff_id').on(t.actorStaffId),
+    actionIdx: index('idx_staff_audit_logs_action').on(t.action),
+}));
 
 // Relations for relational queries
-export const usersRelations = relations(users, ({ one, many }) => ({
-    profile: one(userProfiles, {
-        fields: [users.id],
-        references: [userProfiles.userId]
+export const staffUsersRelations = relations(staffUsers, ({ many }) => ({
+    auditLogs: many(staffAuditLogs),
+}));
+
+export const staffAuditLogsRelations = relations(staffAuditLogs, ({ one }) => ({
+    actor: one(staffUsers, {
+        fields: [staffAuditLogs.actorStaffId],
+        references: [staffUsers.id],
+    }),
+}));
+
+export const customersRelations = relations(customers, ({ one, many }) => ({
+    profile: one(customerProfiles, {
+        fields: [customers.id],
+        references: [customerProfiles.customerId]
     }),
     cartItems: many(cartItems),
     orders: many(orders),
     inventoryReservations: many(inventoryReservations),
 }));
 
-export const userProfilesRelations = relations(userProfiles, ({ one }) => ({
-    user: one(users, {
-        fields: [userProfiles.userId],
-        references: [users.id]
+export const customerProfilesRelations = relations(customerProfiles, ({ one }) => ({
+    customer: one(customers, {
+        fields: [customerProfiles.customerId],
+        references: [customers.id]
     }),
 }));
 
@@ -145,9 +201,9 @@ export const productsRelations = relations(products, ({ one, many }) => ({
 }));
 
 export const cartItemsRelations = relations(cartItems, ({ one }) => ({
-    user: one(users, {
-        fields: [cartItems.userId],
-        references: [users.id]
+    customer: one(customers, {
+        fields: [cartItems.customerId],
+        references: [customers.id]
     }),
     product: one(products, {
         fields: [cartItems.productId],
@@ -156,9 +212,9 @@ export const cartItemsRelations = relations(cartItems, ({ one }) => ({
 }));
 
 export const ordersRelations = relations(orders, ({ one, many }) => ({
-    user: one(users, {
-        fields: [orders.userId],
-        references: [users.id]
+    customer: one(customers, {
+        fields: [orders.customerId],
+        references: [customers.id]
     }),
     items: many(orderItems),
 }));
@@ -175,9 +231,9 @@ export const orderItemsRelations = relations(orderItems, ({ one }) => ({
 }));
 
 export const inventoryReservationsRelations = relations(inventoryReservations, ({ one }) => ({
-    user: one(users, {
-        fields: [inventoryReservations.userId],
-        references: [users.id]
+    customer: one(customers, {
+        fields: [inventoryReservations.customerId],
+        references: [customers.id]
     }),
     product: one(products, {
         fields: [inventoryReservations.productId],

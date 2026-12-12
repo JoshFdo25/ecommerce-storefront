@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
 import { db } from '../db';
 import { products, categories } from '../db/schema';
-import { eq, and } from 'drizzle-orm';
+import { eq, and, asc, sql, aliasedTable } from 'drizzle-orm';
 import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
 
@@ -14,6 +14,7 @@ export const getProductBySlug = async (req: Request, res: Response) => {
     try {
         const { slug } = req.params;
 
+        const parentCategories = aliasedTable(categories, 'parent_categories');
         const result = await db
             .select({
                 id: products.id,
@@ -22,13 +23,17 @@ export const getProductBySlug = async (req: Request, res: Response) => {
                 description: products.description,
                 price: products.price,
                 stock_quantity: products.stockQuantity,
+                max_per_order: products.maxPerOrder,
                 attributes: products.attributes,
                 images: products.images,
                 category_name: categories.name,
                 category_slug: categories.slug,
+                parent_category_name: parentCategories.name,
+                parent_category_slug: parentCategories.slug,
             })
             .from(products)
             .leftJoin(categories, eq(products.categoryId, categories.id))
+            .leftJoin(parentCategories, eq(categories.parentId, parentCategories.id))
             .where(and(eq(products.slug, slug), eq(products.isActive, true)))
             .limit(1);
 
@@ -43,15 +48,69 @@ export const getProductBySlug = async (req: Request, res: Response) => {
     }
 };
 
+export const getPopularProductSlugs = async (req: Request, res: Response) => {
+    try {
+        const result = await db
+            .select({ slug: products.slug })
+            .from(products)
+            .where(eq(products.isActive, true))
+            .limit(100);
+
+        return res.json(result);
+    } catch (error) {
+        console.error('Error fetching popular product slugs:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
 export const getCategories = async (req: Request, res: Response) => {
     try {
-        const result = await db.select({
-            id: categories.id,
-            name: categories.name,
-            slug: categories.slug,
-            parentId: categories.parentId,
-            imageUrl: categories.imageUrl,
-        }).from(categories);
+        const rows = await db
+            .select({
+                id: categories.id,
+                name: categories.name,
+                slug: categories.slug,
+                parentId: categories.parentId,
+                imageUrl: categories.imageUrl,
+                attributeTemplate: categories.attributeTemplate,
+                directProductCount: sql<number>`cast(count(${products.id}) as integer)`,
+            })
+            .from(categories)
+            .leftJoin(
+                products,
+                and(eq(products.categoryId, categories.id), eq(products.isActive, true))
+            )
+            .groupBy(categories.id)
+            .orderBy(asc(categories.name));
+
+        // Build rolled-up product counts (direct products + all descendant subcategories)
+        const childrenMap = new Map<string, string[]>();
+        const directCountMap = new Map<string, number>();
+
+        for (const row of rows) {
+            directCountMap.set(row.id, Number(row.directProductCount) || 0);
+            if (row.parentId) {
+                const list = childrenMap.get(row.parentId) || [];
+                list.push(row.id);
+                childrenMap.set(row.parentId, list);
+            }
+        }
+
+        const getRolledUpCount = (catId: string, visited = new Set<string>()): number => {
+            if (visited.has(catId)) return 0;
+            visited.add(catId);
+            let total = directCountMap.get(catId) || 0;
+            const childIds = childrenMap.get(catId) || [];
+            for (const childId of childIds) {
+                total += getRolledUpCount(childId, visited);
+            }
+            return total;
+        };
+
+        const result = rows.map(({ directProductCount, ...cat }) => ({
+            ...cat,
+            productCount: getRolledUpCount(cat.id),
+        }));
 
         return res.json(result);
     } catch (error) {

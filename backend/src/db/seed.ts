@@ -1,7 +1,7 @@
 import { db } from './index';
 import { sql } from 'drizzle-orm';
 import { withUserTransaction } from './utils';
-import { users, categories, products } from './schema';
+import { categories, products } from './schema';
 
 async function verifyConnection() {
     try {

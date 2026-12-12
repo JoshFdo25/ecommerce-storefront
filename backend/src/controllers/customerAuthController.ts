@@ -1,0 +1,403 @@
+import { Request, Response } from 'express';
+import bcrypt from 'bcrypt';
+import crypto from 'crypto';
+import { db } from '../db';
+import { customers, customerProfiles } from '../db/schema';
+import { eq, sql } from 'drizzle-orm';
+import { redisClient } from '../lib/redis';
+import { sendEmail } from '../lib/email';
+import { migrateGuestCartToCustomer } from '../lib/cart';
+import { timingSafeEqualStrings, DUMMY_BCRYPT_HASH } from '../lib/crypto';
+import { executeCustomerRefreshRotation } from '../lib/customerRefresh';
+import {
+    signCustomerAccessToken,
+    setCustomerCookies,
+    clearCustomerCookies,
+    clearStaffCookies,
+    shouldIncludeTokensInBody,
+    registerCustomerSession,
+    revokeCustomerRefreshToken,
+    revokeAllCustomerSessions,
+    blacklistCustomerAccessToken,
+    revokeStaffRefreshToken,
+    blacklistStaffAccessToken,
+} from '../lib/sessions';
+
+const generateCustomerTokens = (customer: { id: string; email: string }) => {
+    const accessToken = signCustomerAccessToken(customer);
+    const refreshToken = crypto.randomBytes(40).toString('hex');
+    return { accessToken, refreshToken };
+};
+
+const isPostgresUniqueViolation = (error: any): boolean => {
+    return error?.code === '23505' || error?.cause?.code === '23505';
+};
+
+/**
+ * Prevents dual-session cookie collisions: when a customer signs in on a browser
+ * that still holds an active staff session, revoke and clear the staff session too.
+ */
+const clearOpposingStaffSession = async (req: Request, res: Response): Promise<void> => {
+    const existingStaffRefresh = req.cookies?.staff_refresh_token;
+    if (existingStaffRefresh) {
+        const hashedStaffRefresh = crypto.createHash('sha256').update(existingStaffRefresh).digest('hex');
+        await revokeStaffRefreshToken(hashedStaffRefresh);
+    }
+    const existingStaffAccess = req.cookies?.storefront_staff_token;
+    if (existingStaffAccess) {
+        await blacklistStaffAccessToken(existingStaffAccess);
+    }
+    clearStaffCookies(res);
+};
+
+export const register = async (req: Request, res: Response) => {
+    try {
+        const { password, firstName, lastName } = req.body;
+        const email = String(req.body.email).trim().toLowerCase();
+
+        const [existingCustomer] = await db
+            .select({ id: customers.id })
+            .from(customers)
+            .where(eq(customers.email, email))
+            .limit(1);
+
+        if (existingCustomer) {
+            return res.status(409).json({ error: 'Email already in use' });
+        }
+
+        const otp = crypto.randomInt(100000, 1000000).toString();
+        const passwordHash = await bcrypt.hash(password, 12);
+
+        const pendingCustomer = {
+            email,
+            passwordHash,
+            firstName,
+            lastName
+        };
+
+        const pipeline = redisClient.pipeline();
+        pipeline.set(`pending_customer:${email}`, JSON.stringify({ otp, user: pendingCustomer }), 'EX', 900); // 15 mins
+        pipeline.del(`pending_customer_attempts:${email}`);
+        await pipeline.exec();
+
+        await sendEmail({
+            to: email,
+            subject: 'Verify your Acme Store account',
+            html: `<h2>Welcome to Acme Store!</h2><p>Your verification code is: <strong>${otp}</strong></p><p>This code expires in 15 minutes.</p>`
+        });
+
+        return res.status(200).json({ message: 'OTP sent to email' });
+    } catch (error) {
+        console.error('Customer Registration Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+export const verifyEmail = async (req: Request, res: Response) => {
+    const email = String(req.body.email).trim().toLowerCase();
+    const lockKey = `pending_customer_lock:${email}`;
+    let lockAcquired = false;
+    let consumedPendingStr: string | null = null;
+
+    try {
+        const { otp, guestSessionId, paymentIntentId } = req.body;
+
+        const pendingStr = await redisClient.get(`pending_customer:${email}`);
+        if (!pendingStr) {
+            return res.status(400).json({ error: 'OTP expired or invalid' });
+        }
+
+        const MAX_OTP_ATTEMPTS = 5;
+        const pendingData = JSON.parse(pendingStr);
+        if (!timingSafeEqualStrings(String(pendingData.otp), String(otp))) {
+            const attemptsKey = `pending_customer_attempts:${email}`;
+            const attempts = await redisClient.incr(attemptsKey);
+            if (attempts === 1) {
+                await redisClient.expire(attemptsKey, 900);
+            }
+            if (attempts >= MAX_OTP_ATTEMPTS) {
+                await redisClient.del(`pending_customer:${email}`, attemptsKey);
+                return res.status(429).json({
+                    error: 'Too many invalid verification attempts. Please request a new verification code.'
+                });
+            }
+            return res.status(400).json({
+                error: 'Incorrect OTP',
+                attemptsRemaining: MAX_OTP_ATTEMPTS - attempts,
+            });
+        }
+
+        // Prevent TOCTOU duplicate creation on concurrent double-clicks:
+        // Acquire a short NX claim lock, then atomically consume pending_customer:{email} via GETDEL.
+        const lockResult = await redisClient.set(lockKey, '1', 'EX', 30, 'NX');
+        if (lockResult !== 'OK') {
+            return res.status(409).json({ error: 'Verification is already in progress. Please wait a moment.' });
+        }
+        lockAcquired = true;
+
+        consumedPendingStr = await redisClient.getdel(`pending_customer:${email}`);
+        if (!consumedPendingStr) {
+            return res.status(400).json({ error: 'OTP expired or invalid' });
+        }
+
+        const consumedData = JSON.parse(consumedPendingStr);
+        const { passwordHash, firstName, lastName } = consumedData.user;
+
+        // Transaction to create Customer and Customer Profile
+        const newCustomer = await db.transaction(async (tx) => {
+            const [customer] = await tx
+                .insert(customers)
+                .values({ email, passwordHash })
+                .returning({ id: customers.id, email: customers.email });
+
+            await tx.insert(customerProfiles).values({
+                customerId: customer.id,
+                firstName: firstName || null,
+                lastName: lastName || null,
+            });
+
+            // Link specific guest order if requested (case-insensitive email match)
+            if (paymentIntentId) {
+                await tx.execute(sql`
+                    UPDATE orders 
+                    SET customer_id = ${customer.id} 
+                    WHERE stripe_payment_intent_id = ${paymentIntentId}
+                      AND LOWER(shipping_address->>'email') = ${email}
+                      AND customer_id IS NULL
+                `);
+            }
+
+            return customer;
+        });
+
+        // Consumed cleanly — clear attempts counter and prevent restoration in catch
+        consumedPendingStr = null;
+        await redisClient.del(`pending_customer_attempts:${email}`);
+
+        const { accessToken, refreshToken } = generateCustomerTokens(newCustomer);
+        const hashedToken = crypto.createHash('sha256').update(refreshToken).digest('hex');
+        await registerCustomerSession(newCustomer.id, hashedToken);
+
+        // Guest Cart Migration logic
+        if (guestSessionId) {
+            await migrateGuestCartToCustomer(newCustomer.id, guestSessionId);
+        }
+
+        await clearOpposingStaffSession(req, res);
+        setCustomerCookies(res, accessToken, refreshToken);
+
+        const userPayload = {
+            id: newCustomer.id,
+            role: 'customer',
+            email: newCustomer.email,
+            firstName,
+            lastName
+        };
+
+        return res.status(201).json(
+            shouldIncludeTokensInBody(req)
+                ? { accessToken, refreshToken, user: userPayload }
+                : { user: userPayload }
+        );
+    } catch (error) {
+        if (isPostgresUniqueViolation(error)) {
+            await redisClient.del(`pending_customer_attempts:${email}`).catch(() => {});
+            return res.status(409).json({ error: 'Email already in use' });
+        }
+        // Restore pending OTP on transient DB/infra failure so the user can retry
+        if (consumedPendingStr) {
+            await redisClient.set(`pending_customer:${email}`, consumedPendingStr, 'EX', 900).catch(() => {});
+        }
+        console.error('Customer Verify Email Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    } finally {
+        if (lockAcquired) {
+            await redisClient.del(lockKey).catch(() => {});
+        }
+    }
+};
+
+export const login = async (req: Request, res: Response) => {
+    try {
+        const { password, guestSessionId, paymentIntentId } = req.body;
+        const email = String(req.body.email).trim().toLowerCase();
+
+        const [customer] = await db
+            .select()
+            .from(customers)
+            .where(eq(customers.email, email))
+            .limit(1);
+
+        // Always execute cost-12 bcrypt comparison to neutralize email enumeration timing side-channels
+        const isValidPassword = await bcrypt.compare(
+            password,
+            customer?.passwordHash || DUMMY_BCRYPT_HASH
+        );
+
+        if (!customer || customer.isDeleted || !customer.isActive || !isValidPassword) {
+            return res.status(401).json({ error: 'Invalid credentials' });
+        }
+
+        const [profile] = await db
+            .select()
+            .from(customerProfiles)
+            .where(eq(customerProfiles.customerId, customer.id))
+            .limit(1);
+
+        const { accessToken, refreshToken } = generateCustomerTokens(customer);
+        const hashedToken = crypto.createHash('sha256').update(refreshToken).digest('hex');
+        await registerCustomerSession(customer.id, hashedToken);
+
+        // Link guest order if requested (case-insensitive email match)
+        if (paymentIntentId) {
+            await db.execute(sql`
+                UPDATE orders 
+                SET customer_id = ${customer.id} 
+                WHERE stripe_payment_intent_id = ${paymentIntentId}
+                  AND LOWER(shipping_address->>'email') = ${email}
+                  AND customer_id IS NULL
+            `);
+        }
+
+        // Guest Cart Migration
+        if (guestSessionId) {
+            await migrateGuestCartToCustomer(customer.id, guestSessionId);
+        }
+
+        await clearOpposingStaffSession(req, res);
+        setCustomerCookies(res, accessToken, refreshToken);
+
+        const userPayload = {
+            id: customer.id,
+            role: 'customer',
+            email: customer.email,
+            firstName: profile?.firstName,
+            lastName: profile?.lastName,
+            avatarUrl: profile?.avatarUrl
+        };
+
+        return res.json(
+            shouldIncludeTokensInBody(req)
+                ? { accessToken, refreshToken, user: userPayload }
+                : { user: userPayload }
+        );
+    } catch (error) {
+        console.error('Customer Login Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+export const refresh = async (req: Request, res: Response) => {
+    try {
+        const { refreshToken, guestSessionId } = req.body || {};
+        const incomingGuestId = guestSessionId || (req.query?.guestSessionId as string);
+        const tokenToVerify = refreshToken || req.cookies?.customer_refresh_token;
+
+        if (!tokenToVerify) {
+            clearCustomerCookies(res);
+            return res.status(400).json({ error: 'Missing refresh token' });
+        }
+
+        const result = await executeCustomerRefreshRotation(tokenToVerify, res, incomingGuestId);
+        if (!result.ok) {
+            return res.status(result.status).json({ error: result.error });
+        }
+
+        return res.json(
+            shouldIncludeTokensInBody(req)
+                ? result.payload
+                : { user: result.payload.user }
+        );
+    } catch (error) {
+        console.error('Customer Refresh Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+export const forgotPassword = async (req: Request, res: Response) => {
+    try {
+        const email = String(req.body.email).trim().toLowerCase();
+        const [customer] = await db
+            .select()
+            .from(customers)
+            .where(eq(customers.email, email))
+            .limit(1);
+
+        if (customer && !customer.isDeleted && customer.isActive) {
+            const token = crypto.randomBytes(32).toString('hex');
+            const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
+
+            await redisClient.set(`customer_reset:${email}`, hashedToken, 'EX', 900); // 15 mins
+
+            const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
+            const resetLink = `${frontendUrl}/reset-password?token=${token}&email=${encodeURIComponent(email)}`;
+
+            await sendEmail({
+                to: email,
+                subject: 'Customer Password Reset Request',
+                html: `<p>Click <a href="${resetLink}">here</a> to reset your password. This link expires in 15 minutes.</p>`
+            });
+        }
+
+        return res.json({ message: 'If an account with that email exists, we sent a password reset link.' });
+    } catch (error) {
+        console.error('Customer Forgot Password Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+export const resetPassword = async (req: Request, res: Response) => {
+    try {
+        const { token, newPassword } = req.body;
+        const email = String(req.body.email).trim().toLowerCase();
+        const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
+        const storedToken = await redisClient.get(`customer_reset:${email}`);
+
+        if (!storedToken || !timingSafeEqualStrings(storedToken, hashedToken)) {
+            return res.status(400).json({ error: 'Invalid or expired reset token' });
+        }
+
+        const newPasswordHash = await bcrypt.hash(newPassword, 12);
+        const [updatedCustomer] = await db
+            .update(customers)
+            .set({ passwordHash: newPasswordHash })
+            .where(eq(customers.email, email))
+            .returning({ id: customers.id });
+
+        await redisClient.del(`customer_reset:${email}`);
+
+        // Immediately revoke all existing customer refresh & access tokens across all devices
+        if (updatedCustomer?.id) {
+            await revokeAllCustomerSessions(updatedCustomer.id, false);
+        }
+
+        return res.json({ message: 'Password has been reset successfully.' });
+    } catch (error) {
+        console.error('Customer Reset Password Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+export const logout = async (req: Request, res: Response) => {
+    try {
+        const refreshToken =
+            req.body?.refreshToken ||
+            req.cookies?.customer_refresh_token;
+
+        if (refreshToken) {
+            const hashedToken = crypto.createHash('sha256').update(refreshToken).digest('hex');
+            await revokeCustomerRefreshToken(hashedToken);
+        }
+
+        const accessToken =
+            req.headers.authorization?.split(' ')[1] ||
+            req.cookies?.storefront_customer_token;
+        await blacklistCustomerAccessToken(accessToken);
+
+        clearCustomerCookies(res);
+        return res.json({ message: 'Customer logged out successfully' });
+    } catch (error) {
+        console.error('Customer Logout Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};

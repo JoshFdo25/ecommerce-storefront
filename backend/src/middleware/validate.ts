@@ -10,9 +10,11 @@ export const validateRequest = (schema: ZodSchema) => {
             next();
         } catch (error) {
             if (error instanceof ZodError) {
+                const issues = (error as any).issues || (error as any).errors || [];
+                const firstMsg = issues[0]?.message || 'Invalid request data';
                 return res.status(400).json({
-                    error: 'Invalid request data',
-                    details: error.errors
+                    error: firstMsg,
+                    details: issues
                 });
             }
             return res.status(500).json({ error: 'Internal Server Error' });
@@ -29,9 +31,11 @@ export const validateQuery = (schema: ZodSchema) => {
             next();
         } catch (error) {
             if (error instanceof ZodError) {
+                const issues = (error as any).issues || (error as any).errors || [];
+                const firstMsg = issues[0]?.message || 'Invalid query parameters';
                 return res.status(400).json({
-                    error: 'Invalid query parameters',
-                    details: error.errors
+                    error: firstMsg,
+                    details: issues
                 });
             }
             console.error("validateQuery error:", error);

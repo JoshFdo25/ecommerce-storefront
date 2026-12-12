@@ -6,6 +6,7 @@ export interface CartItem {
   name: string;
   price: number;
   stock_quantity: number;
+  max_per_order?: number | null;
   quantity: number;
   images?: string[];
 }

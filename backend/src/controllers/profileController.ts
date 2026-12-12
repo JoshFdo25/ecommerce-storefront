@@ -1,20 +1,19 @@
 import { Request, Response } from 'express';
 import { db } from '../db';
-import { userProfiles } from '../db/schema';
-import { eq } from 'drizzle-orm';
+import { customers, customerProfiles, orders, orderItems, products } from '../db/schema';
+import { eq, desc } from 'drizzle-orm';
 import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
 
-// Initialize Supabase Client
 const supabaseUrl = process.env.SUPABASE_URL!;
 const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
 const supabase = createClient(supabaseUrl, supabaseKey);
 
 export const uploadAvatar = async (req: Request, res: Response): Promise<void> => {
   try {
-    const userId = req.user?.id; // Using requireAuth populated req.user.id
-    if (!userId) {
-      res.status(401).json({ error: 'Unauthorized' });
+    const customerId = req.customer?.id || req.user?.id;
+    if (!customerId) {
+      res.status(401).json({ error: 'Customer unauthorized' });
       return;
     }
 
@@ -23,7 +22,6 @@ export const uploadAvatar = async (req: Request, res: Response): Promise<void> =
       return;
     }
 
-    // 1. Verify Magic Numbers to ensure it's a real image (Dynamic import for ESM)
     const { fileTypeFromBuffer } = await import('file-type');
     const type = await fileTypeFromBuffer(req.file.buffer);
     
@@ -32,17 +30,14 @@ export const uploadAvatar = async (req: Request, res: Response): Promise<void> =
       return;
     }
 
-    // 2. Sanitize and Compress with Sharp
     const processedImageBuffer = await sharp(req.file.buffer)
       .resize(400, 400, { fit: 'cover' })
       .webp({ quality: 80 })
       .toBuffer();
 
-    // 3. Upload to Supabase Storage
-    // Use a static path per user to overwrite previous avatars and prevent storage bloat
-    const fileName = `${userId}/avatar.webp`;
+    const fileName = `${customerId}/avatar.webp`;
     
-    const { data: uploadData, error: uploadError } = await supabase
+    const { error: uploadError } = await supabase
       .storage
       .from('avatars')
       .upload(fileName, processedImageBuffer, {
@@ -56,7 +51,6 @@ export const uploadAvatar = async (req: Request, res: Response): Promise<void> =
       return;
     }
 
-    // Get public URL and append a timestamp to bust browser cache
     const { data: { publicUrl } } = supabase
       .storage
       .from('avatars')
@@ -64,10 +58,9 @@ export const uploadAvatar = async (req: Request, res: Response): Promise<void> =
 
     const cacheBustedUrl = `${publicUrl}?t=${new Date().getTime()}`;
 
-    // 4. Update Database
-    await db.update(userProfiles)
+    await db.update(customerProfiles)
       .set({ avatarUrl: cacheBustedUrl, updatedAt: new Date() })
-      .where(eq(userProfiles.userId, userId));
+      .where(eq(customerProfiles.customerId, customerId));
 
     res.status(200).json({
       message: 'Avatar updated successfully',
@@ -82,24 +75,23 @@ export const uploadAvatar = async (req: Request, res: Response): Promise<void> =
 
 export const getProfile = async (req: Request, res: Response): Promise<void> => {
   try {
-    const userId = req.user?.id;
-    if (!userId) {
-      res.status(401).json({ error: 'Unauthorized' });
+    const customerId = req.customer?.id || req.user?.id;
+    if (!customerId) {
+      res.status(401).json({ error: 'Customer unauthorized' });
       return;
     }
 
-    const { users } = await import('../db/schema');
     const profile = await db.select({
-      firstName: userProfiles.firstName,
-      lastName: userProfiles.lastName,
-      phone: userProfiles.phone,
-      avatarUrl: userProfiles.avatarUrl,
-      shippingAddress: userProfiles.shippingAddress,
-      email: users.email
+      firstName: customerProfiles.firstName,
+      lastName: customerProfiles.lastName,
+      phone: customerProfiles.phone,
+      avatarUrl: customerProfiles.avatarUrl,
+      shippingAddress: customerProfiles.shippingAddress,
+      email: customers.email
     })
-    .from(userProfiles)
-    .innerJoin(users, eq(userProfiles.userId, users.id))
-    .where(eq(userProfiles.userId, userId))
+    .from(customerProfiles)
+    .innerJoin(customers, eq(customerProfiles.customerId, customers.id))
+    .where(eq(customerProfiles.customerId, customerId))
     .limit(1);
 
     if (profile.length === 0) {
@@ -116,23 +108,25 @@ export const getProfile = async (req: Request, res: Response): Promise<void> => 
 
 export const updateProfile = async (req: Request, res: Response): Promise<void> => {
   try {
-    const userId = req.user?.id;
-    if (!userId) {
-      res.status(401).json({ error: 'Unauthorized' });
+    const customerId = req.customer?.id || req.user?.id;
+    if (!customerId) {
+      res.status(401).json({ error: 'Customer unauthorized' });
       return;
     }
 
     const { firstName, lastName, phone, shippingAddress } = req.body;
 
-    await db.update(userProfiles)
-      .set({ 
-        firstName, 
-        lastName, 
-        phone, 
-        shippingAddress, 
-        updatedAt: new Date() 
-      })
-      .where(eq(userProfiles.userId, userId));
+    const updateData: Record<string, any> = {
+      updatedAt: new Date(),
+    };
+    if (firstName !== undefined) updateData.firstName = firstName;
+    if (lastName !== undefined) updateData.lastName = lastName;
+    if (phone !== undefined) updateData.phone = phone;
+    if (shippingAddress !== undefined) updateData.shippingAddress = shippingAddress;
+
+    await db.update(customerProfiles)
+      .set(updateData)
+      .where(eq(customerProfiles.customerId, customerId));
 
     res.json({ success: true, message: 'Profile updated successfully' });
   } catch (error) {
@@ -143,23 +137,20 @@ export const updateProfile = async (req: Request, res: Response): Promise<void> 
 
 export const getOrders = async (req: Request, res: Response): Promise<void> => {
   try {
-    const userId = req.user?.id;
-    if (!userId) {
-      res.status(401).json({ error: 'Unauthorized' });
+    const customerId = req.customer?.id || req.user?.id;
+    if (!customerId) {
+      res.status(401).json({ error: 'Customer unauthorized' });
       return;
     }
 
-    const { orders, orderItems, products } = await import('../db/schema');
-    const { desc, eq } = await import('drizzle-orm');
-
-    // Fetch orders for this user
-    const userOrders = await db.select()
+    // Fetch orders for this customer
+    const customerOrders = await db.select()
       .from(orders)
-      .where(eq(orders.userId, userId))
+      .where(eq(orders.customerId, customerId))
       .orderBy(desc(orders.createdAt));
 
     // For each order, fetch items with product images
-    const enrichedOrders = await Promise.all(userOrders.map(async (order) => {
+    const enrichedOrders = await Promise.all(customerOrders.map(async (order) => {
       const items = await db.select({
         id: orderItems.id,
         productId: orderItems.productId,

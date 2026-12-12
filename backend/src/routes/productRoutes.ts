@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import multer from 'multer';
-import { requireAuth } from '../middleware/auth';
+import { requireStaffPermission } from '../middleware/staffAuth';
 import { uploadProductImages } from '../controllers/productController';
 
 const router = Router();
@@ -11,10 +11,10 @@ const upload = multer({
   limits: { fileSize: 5 * 1024 * 1024 } // 5MB
 });
 
-// Only managers and admins can upload product images
+// Only staff with catalog:write permission (or admin) can upload product images
 router.post(
   '/:id/images',
-  requireAuth(['manager', 'admin']),
+  requireStaffPermission('catalog:write'),
   upload.array('images', 5),
   uploadProductImages
 );

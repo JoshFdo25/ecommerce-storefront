@@ -1,72 +1,327 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
-// Configuration for routes that require protection
-const protectedRoutes = {
-  profile: ['customer', 'manager', 'admin'],
-  dashboard: ['manager', 'admin']
-};
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
-export function proxy(request: NextRequest) {
-  const path = request.nextUrl.pathname;
-  
-  // Fast path: bypass if not a protected route
-  const isProfileRoute = path.startsWith('/profile');
-  const isDashboardRoute = path.startsWith('/dashboard');
-  
-  if (!isProfileRoute && !isDashboardRoute) {
-    return NextResponse.next();
+const JWT_ISSUER = 'acme-store-api';
+const CUSTOMER_JWT_AUDIENCE = 'storefront-customer';
+const STAFF_JWT_AUDIENCE = 'storefront-staff';
+
+const cachedCryptoKeys = new Map<string, CryptoKey>();
+
+function base64UrlToBytes(base64Url: string): Uint8Array<ArrayBuffer> {
+  const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+  const padLength = (4 - (base64.length % 4)) % 4;
+  const padded = base64 + '='.repeat(padLength);
+  const binary = atob(padded);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
   }
+  return bytes;
+}
 
-  // Extract access token
-  const token = request.cookies.get('access_token')?.value;
+function decodeBase64UrlJson(base64Url: string): any {
+  const bytes = base64UrlToBytes(base64Url);
+  return JSON.parse(textDecoder.decode(bytes));
+}
 
-  if (!token) {
-    // Unauthenticated: Redirect to login with callback URL
-    const url = new URL('/login', request.url);
-    url.searchParams.set('callbackUrl', encodeURI(path));
-    return NextResponse.redirect(url);
+async function getHmacVerifyKey(secret: string): Promise<CryptoKey> {
+  const existing = cachedCryptoKeys.get(secret);
+  if (existing) return existing;
+
+  const key = await crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['verify']
+  );
+  cachedCryptoKeys.set(secret, key);
+  return key;
+}
+
+interface VerifiedJwt {
+  payload: any;
+  expired: boolean;
+}
+
+type TokenDomain = 'customer' | 'staff';
+
+function getDomainSecret(domain: TokenDomain): string | undefined {
+  const isProd = process.env.NODE_ENV === 'production';
+  if (domain === 'staff') {
+    return process.env.STAFF_JWT_SECRET?.trim() || (!isProd ? process.env.JWT_SECRET?.trim() : undefined);
   }
+  return process.env.CUSTOMER_JWT_SECRET?.trim() || (!isProd ? process.env.JWT_SECRET?.trim() : undefined);
+}
+
+/**
+ * Cryptographically verifies an HS256 JWT using Web Crypto API (Edge & Node compatible).
+ * Uses domain-isolated secrets (CUSTOMER_JWT_SECRET vs STAFF_JWT_SECRET) and pins
+ * alg=HS256, iss, aud, and type claims to prevent cross-domain token confusion.
+ */
+async function verifyJwt(token: string | undefined, domain: TokenDomain): Promise<VerifiedJwt | null> {
+  const secret = getDomainSecret(domain);
+  if (!token || !secret) return null;
 
   try {
-    // Base64-decode the JWT payload (Edge compatible)
-    // JWT format: header.payload.signature
-    const payloadBase64Url = token.split('.')[1];
-    
-    if (!payloadBase64Url) {
-      throw new Error('Invalid token format');
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+
+    const [headerB64, payloadB64, signatureB64] = parts;
+    const header = decodeBase64UrlJson(headerB64);
+
+    // Pin HS256 to prevent alg:none and algorithm-confusion attacks
+    if (!header || header.alg !== 'HS256') return null;
+
+    const key = await getHmacVerifyKey(secret);
+    const signatureBytes = base64UrlToBytes(signatureB64);
+    const signingInput = textEncoder.encode(`${headerB64}.${payloadB64}`);
+
+    const isValid = await crypto.subtle.verify(
+      'HMAC',
+      key,
+      signatureBytes,
+      signingInput
+    );
+
+    if (!isValid) return null;
+
+    const payload = decodeBase64UrlJson(payloadB64);
+    if (!payload || typeof payload !== 'object') return null;
+
+    const expectedAud = domain === 'staff' ? STAFF_JWT_AUDIENCE : CUSTOMER_JWT_AUDIENCE;
+    if (payload.iss !== JWT_ISSUER || payload.aud !== expectedAud || payload.type !== domain) {
+      return null;
     }
 
-    // Base64Url to Base64 conversion
-    const payloadBase64 = payloadBase64Url.replace(/-/g, '+').replace(/_/g, '/');
-    
-    // Decode base64 using atob (Edge compatible)
-    const payloadString = atob(payloadBase64);
-    const payload = JSON.parse(payloadString);
-    
-    const userRole = payload.role as string;
+    const expired =
+      typeof payload.exp !== 'number' || payload.exp * 1000 <= Date.now();
 
-    // Route Authorization Logic
-    if (isProfileRoute && !protectedRoutes.profile.includes(userRole)) {
-      return NextResponse.redirect(new URL('/', request.url));
-    }
-
-    if (isDashboardRoute && !protectedRoutes.dashboard.includes(userRole)) {
-      return NextResponse.redirect(new URL('/profile', request.url));
-    }
-
-    // Authorized
-    return NextResponse.next();
-  } catch (error) {
-    console.error('Middleware token parse error:', error);
-    // If token is malformed, force re-login
-    const url = new URL('/login', request.url);
-    return NextResponse.redirect(url);
+    return { payload, expired };
+  } catch {
+    return null;
   }
 }
 
+export async function proxy(request: NextRequest) {
+  const path = request.nextUrl.pathname;
+  const search = request.nextUrl.search;
+
+  // 1. Backward-Compatibility 308 Permanent Redirects (Legacy -> Staff)
+  if (path === '/admin/login' || path === '/admin/login/') {
+    return NextResponse.redirect(new URL(`/staff/login${search}`, request.url), 308);
+  }
+
+  if (path === '/admin/forgot-password' || path === '/admin/forgot-password/') {
+    return NextResponse.redirect(new URL(`/staff/forgot-password${search}`, request.url), 308);
+  }
+
+  if (path === '/admin/reset-password' || path === '/admin/reset-password/') {
+    return NextResponse.redirect(new URL(`/staff/reset-password${search}`, request.url), 308);
+  }
+
+  if (path === '/admin' || path === '/admin/') {
+    return NextResponse.redirect(new URL(`/staff/login${search}`, request.url), 308);
+  }
+
+  if (path.startsWith('/invite/')) {
+    const newPath = path.replace('/invite/', '/staff/invite/');
+    return NextResponse.redirect(new URL(`${newPath}${search}`, request.url), 308);
+  }
+
+  if (path === '/dashboard' || path.startsWith('/dashboard/')) {
+    let newPath = '/staff';
+    if (path === '/dashboard/staff' || path.startsWith('/dashboard/staff/')) {
+      newPath = path.replace('/dashboard/staff', '/staff/members');
+    } else if (path !== '/dashboard' && path !== '/dashboard/') {
+      newPath = path.replace('/dashboard', '/staff');
+    }
+    return NextResponse.redirect(new URL(`${newPath}${search}`, request.url), 308);
+  }
+
+  // 2. Route Definitions
+  const isProfileRoute = path.startsWith('/profile');
+  const isStaffPortalRoute =
+    path.startsWith('/staff') &&
+    !path.startsWith('/staff/login') &&
+    !path.startsWith('/staff/forgot-password') &&
+    !path.startsWith('/staff/reset-password') &&
+    !path.startsWith('/staff/invite');
+  const isStaffLoginRoute = path === '/staff/login';
+  const isCustomerLoginRoute = path === '/login';
+
+  const staffToken = request.cookies.get('storefront_staff_token')?.value;
+  const staffRefreshToken = request.cookies.get('staff_refresh_token')?.value;
+
+  const customerToken = request.cookies.get('storefront_customer_token')?.value;
+  const customerRefreshToken = request.cookies.get('customer_refresh_token')?.value;
+
+  // 3. Staff Portal Routes (Strictly Staff — cryptographically verified with STAFF_JWT_SECRET)
+  if (isStaffPortalRoute) {
+    if (!staffToken && !staffRefreshToken) {
+      const url = new URL('/staff/login', request.url);
+      url.searchParams.set('callbackUrl', encodeURI(path));
+      return NextResponse.redirect(url);
+    }
+
+    if (!staffToken && staffRefreshToken) {
+      return NextResponse.next();
+    }
+
+    const verified = await verifyJwt(staffToken, 'staff');
+    if (
+      !verified ||
+      !['manager', 'admin'].includes(verified.payload.role)
+    ) {
+      const url = new URL('/staff/login', request.url);
+      url.searchParams.set('callbackUrl', encodeURI(path));
+      const res = NextResponse.redirect(url);
+      if (!verified) {
+        res.cookies.delete('storefront_staff_token');
+      }
+      return res;
+    }
+
+    if (verified.expired) {
+      if (staffRefreshToken) {
+        return NextResponse.next();
+      }
+      const url = new URL('/staff/login', request.url);
+      url.searchParams.set('callbackUrl', encodeURI(path));
+      const res = NextResponse.redirect(url);
+      res.cookies.delete('storefront_staff_token');
+      return res;
+    }
+
+    // Role & Granular Permission Checks (from cryptographically verified payload)
+    const role = verified.payload.role;
+    const permissions: string[] = Array.isArray(verified.payload.permissions)
+      ? verified.payload.permissions
+      : [];
+
+    if (role !== 'admin') {
+      // 1. Members / Team management is Strictly Admin
+      if (path === '/staff/members' || path.startsWith('/staff/members/')) {
+        return NextResponse.redirect(new URL('/staff?denied=true', request.url));
+      }
+
+      // 2. Add or Edit Product requires catalog:write
+      if (
+        path === '/staff/products/new' ||
+        (path.startsWith('/staff/products/') && path !== '/staff/products')
+      ) {
+        if (!permissions.includes('catalog:write')) {
+          return NextResponse.redirect(new URL('/staff/products?denied=true', request.url));
+        }
+      }
+
+      // 3. Products list requires catalog:read
+      if (path === '/staff/products') {
+        if (!permissions.includes('catalog:read')) {
+          return NextResponse.redirect(new URL('/staff?denied=true', request.url));
+        }
+      }
+
+      // 4. Categories requires catalog:read
+      if (path === '/staff/categories' || path.startsWith('/staff/categories/')) {
+        if (!permissions.includes('catalog:read')) {
+          return NextResponse.redirect(new URL('/staff?denied=true', request.url));
+        }
+      }
+
+      // 5. Orders requires orders:read
+      if (path === '/staff/orders' || path.startsWith('/staff/orders/')) {
+        if (!permissions.includes('orders:read')) {
+          return NextResponse.redirect(new URL('/staff?denied=true', request.url));
+        }
+      }
+
+      // 6. Customers requires customers:read
+      if (path === '/staff/customers' || path.startsWith('/staff/customers/')) {
+        if (!permissions.includes('customers:read')) {
+          return NextResponse.redirect(new URL('/staff?denied=true', request.url));
+        }
+      }
+    }
+
+    return NextResponse.next();
+  }
+
+  // 4. Profile Routes (Strictly Customer — cryptographically verified with CUSTOMER_JWT_SECRET)
+  if (isProfileRoute) {
+    // If authenticated with a valid staff session, redirect away from customer profile to staff portal
+    if (staffToken) {
+      const verifiedStaff = await verifyJwt(staffToken, 'staff');
+      if (verifiedStaff && !verifiedStaff.expired) {
+        return NextResponse.redirect(new URL('/staff', request.url));
+      }
+    } else if (staffRefreshToken && !customerToken && !customerRefreshToken) {
+      return NextResponse.redirect(new URL('/staff', request.url));
+    }
+
+    if (!customerToken && !customerRefreshToken) {
+      const url = new URL('/login', request.url);
+      url.searchParams.set('callbackUrl', encodeURI(path));
+      return NextResponse.redirect(url);
+    }
+
+    if (!customerToken && customerRefreshToken) {
+      return NextResponse.next();
+    }
+
+    const verified = await verifyJwt(customerToken, 'customer');
+    if (!verified) {
+      const url = new URL('/login', request.url);
+      url.searchParams.set('callbackUrl', encodeURI(path));
+      const res = NextResponse.redirect(url);
+      res.cookies.delete('storefront_customer_token');
+      res.cookies.delete('storefront_access_token');
+      return res;
+    }
+
+    if (verified.expired) {
+      if (customerRefreshToken) {
+        return NextResponse.next();
+      }
+      const url = new URL('/login', request.url);
+      url.searchParams.set('callbackUrl', encodeURI(path));
+      const res = NextResponse.redirect(url);
+      res.cookies.delete('storefront_customer_token');
+      return res;
+    }
+
+    return NextResponse.next();
+  }
+
+  // 5. Staff Login Fast-Forward
+  // Only fast-forward if a cryptographically valid, unexpired staff access token is present
+  if (isStaffLoginRoute && staffToken) {
+    const verified = await verifyJwt(staffToken, 'staff');
+    if (
+      verified &&
+      !verified.expired &&
+      ['manager', 'admin'].includes(verified.payload.role)
+    ) {
+      return NextResponse.redirect(new URL('/staff', request.url));
+    }
+  }
+
+  // 6. Customer Login Fast-Forward
+  // Only fast-forward if a cryptographically valid, unexpired customer access token is present
+  if (isCustomerLoginRoute && customerToken) {
+    const verified = await verifyJwt(customerToken, 'customer');
+    if (verified && !verified.expired) {
+      return NextResponse.redirect(new URL('/profile', request.url));
+    }
+  }
+
+  return NextResponse.next();
+}
+
 export const config = {
-  matcher: [
-    '/((?!api|_next/static|_next/image|favicon.ico).*)',
-  ],
+  matcher: ['/((?!api|_next/static|_next/image|favicon.ico).*)'],
 };

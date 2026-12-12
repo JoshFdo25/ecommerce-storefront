@@ -6,11 +6,13 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import * as z from 'zod';
 import { useCartStore } from '@/store/cart';
 import { useAuthStore } from '@/store/auth';
+import { useStaffAuthStore } from '@/store/staffAuth';
 import { formatCurrency } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 import { FloatingInput } from '@/components/ui/floating-input';
 import { Label } from '@/components/ui/label';
-import { Loader2, Minus, Plus, Trash2 } from 'lucide-react';
+import { Loader2, Minus, Plus, Trash2, ShieldCheck, ArrowRight } from 'lucide-react';
+import Link from 'next/link';
 import { apiClient } from '@/lib/api';
 import { loadStripe } from '@stripe/stripe-js';
 import { Elements, PaymentElement, useStripe, useElements } from '@stripe/react-stripe-js';
@@ -37,6 +39,7 @@ type ShippingFormValues = z.infer<typeof shippingSchema>;
 export default function CheckoutPage() {
   const { items, getGuestSessionId, fetchCart, updateQuantity, removeFromCart } = useCartStore();
   const { isAuthenticated, user } = useAuthStore();
+  const { staff, isAuthenticated: isStaffAuthenticated } = useStaffAuthStore();
   const router = useRouter();
   
   const [clientSecret, setClientSecret] = useState<string | null>(null);
@@ -100,7 +103,10 @@ export default function CheckoutPage() {
     if (id === 'new') {
       setSelectedAddressId('new');
       reset(prev => ({
-        ...prev,
+        email: prev.email,
+        firstName: '',
+        lastName: '',
+        mobile: '',
         addressLine1: '',
         city: '',
         state: '',
@@ -114,7 +120,7 @@ export default function CheckoutPage() {
     if (addr) {
       setSelectedAddressId(id);
       reset(prev => ({
-        ...prev,
+        email: prev.email,
         firstName: addr.firstName,
         lastName: addr.lastName,
         mobile: addr.mobile,
@@ -146,6 +152,29 @@ export default function CheckoutPage() {
       setIsInitializing(false);
     }
   };
+
+  if (isStaffAuthenticated) {
+    return (
+      <div className="container mx-auto px-4 py-20 max-w-lg text-center">
+        <div className="w-16 h-16 bg-amber-100 text-amber-700 rounded-2xl flex items-center justify-center mx-auto mb-6 shadow-sm border border-amber-200">
+          <ShieldCheck className="w-8 h-8" />
+        </div>
+        <h1 className="text-2xl font-bold text-neutral-900 mb-3">Staff Preview Mode</h1>
+        <p className="text-neutral-600 mb-8 leading-relaxed">
+          You are currently logged in with a <strong className="font-semibold text-neutral-800">Staff Account ({staff?.role})</strong>.
+          Staff accounts cannot hold consumer carts or place orders.
+        </p>
+        <div className="flex flex-col sm:flex-row gap-3 justify-center">
+          <Button onClick={() => router.push('/staff')} className="gap-2 bg-neutral-900 hover:bg-neutral-800 text-white">
+            Return to Staff Portal <ArrowRight className="w-4 h-4" />
+          </Button>
+          <Button variant="outline" onClick={() => router.push('/')}>
+            Browse Storefront
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   if (items.length === 0 && !clientSecret) {
     return (
@@ -210,7 +239,7 @@ export default function CheckoutPage() {
                           <span className="px-2 text-xs font-medium w-6 text-center select-none">{item.quantity}</span>
                           <button 
                             className="px-2 hover:bg-neutral-100 disabled:opacity-50 transition-colors"
-                            disabled={item.quantity >= item.stock_quantity}
+                            disabled={item.quantity >= (item.max_per_order != null ? Math.min(item.stock_quantity, item.max_per_order) : item.stock_quantity)}
                             onClick={() => updateQuantity(item.product_id, item.quantity + 1)}
                           >
                             <Plus className="w-3 h-3" />

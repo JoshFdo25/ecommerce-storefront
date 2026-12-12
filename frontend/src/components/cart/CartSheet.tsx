@@ -79,7 +79,7 @@ export function CartSheet() {
                         <span className="w-8 text-center text-sm font-medium">{item.quantity}</span>
                         <button 
                           className="px-2 py-1 text-neutral-500 hover:text-black disabled:opacity-50"
-                          disabled={item.quantity >= item.stock_quantity}
+                          disabled={item.quantity >= (item.max_per_order != null ? Math.min(item.stock_quantity, item.max_per_order) : item.stock_quantity)}
                           onClick={() => updateQuantity(item.product_id, item.quantity + 1)}
                         >
                           <Plus className="w-4 h-4" />

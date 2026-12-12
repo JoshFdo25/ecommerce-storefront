@@ -1,9 +1,10 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import { useCartStore } from '@/store/cart';
-import { Loader2, ShoppingCart } from 'lucide-react';
+import { useStaffAuthStore } from '@/store/staffAuth';
+import { Loader2, ShoppingCart, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 
 interface AddToCartButtonProps {
@@ -14,7 +15,13 @@ interface AddToCartButtonProps {
 
 export function AddToCartButton({ productId, stock, className }: AddToCartButtonProps) {
   const { addToCart } = useCartStore();
+  const { staff, isAuthenticated: isStaffAuthenticated } = useStaffAuthStore();
+  const [mounted, setMounted] = useState(false);
   const [isAdding, setIsAdding] = useState(false);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
 
   const handleAdd = async () => {
     if (stock <= 0) return;
@@ -33,6 +40,20 @@ export function AddToCartButton({ productId, stock, className }: AddToCartButton
       setIsAdding(false);
     }
   };
+
+  if (mounted && isStaffAuthenticated && staff) {
+    return (
+      <Button 
+        disabled
+        variant="outline"
+        className={`w-full text-xs font-medium border-dashed border-amber-500/40 text-amber-600 dark:text-amber-400 bg-amber-500/5 ${className || ''}`}
+        size="lg"
+      >
+        <ShieldCheck className="mr-1.5 h-4 w-4" />
+        Staff Preview (Stock: {stock})
+      </Button>
+    );
+  }
 
   return (
     <Button 

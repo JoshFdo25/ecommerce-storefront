@@ -42,9 +42,21 @@ function SearchResults({
 
   if (isFetching) {
     return (
-      <div className="py-12 text-center text-muted-foreground flex flex-col items-center justify-center">
-        <Loader2 className="w-8 h-8 mb-4 animate-spin opacity-50" />
-        <p className="font-medium text-sm">Searching...</p>
+      <div className="py-4 flex flex-col gap-2">
+        <div className="flex flex-col gap-2 pr-2">
+          {Array.from({ length: 3 }).map((_, i) => (
+            <div key={i} className="flex items-center gap-4 p-3 rounded-lg border border-transparent animate-pulse">
+              <div className="w-12 h-12 rounded bg-muted flex-shrink-0" />
+              <div className="flex-1 min-w-0 flex flex-col justify-center gap-2">
+                <div className="h-2.5 w-16 bg-muted rounded" />
+                <div className="h-3.5 w-3/4 bg-muted rounded" />
+              </div>
+              <div className="text-right flex-shrink-0 ml-2">
+                <div className="h-4 w-12 bg-muted rounded" />
+              </div>
+            </div>
+          ))}
+        </div>
       </div>
     );
   }
@@ -121,7 +133,7 @@ export function GlobalSearch() {
   const inputRef = useRef<HTMLInputElement>(null);
   const router = useRouter();
 
-  const { setParams, data, isFetching } = useSearch({ limit: 5 });
+  const { setParams, data, isFetching, isDebouncing } = useSearch({ limit: 5 });
 
   // Keyboard shortcut listener
   useEffect(() => {
@@ -206,7 +218,7 @@ export function GlobalSearch() {
           <SearchResults 
             query={inputValue} 
             hits={data?.hits || []} 
-            isFetching={isFetching}
+            isFetching={isFetching || isDebouncing}
             onClose={() => setOpen(false)} 
             onViewAll={handleSearchSubmit} 
           />

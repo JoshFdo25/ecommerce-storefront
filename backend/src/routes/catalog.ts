@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { searchProducts, searchRateLimiter } from '../controllers/searchController';
-import { getProductBySlug, getCategories, uploadCategoryImage } from '../controllers/catalogController';
+import { getProductBySlug, getCategories, uploadCategoryImage, getPopularProductSlugs } from '../controllers/catalogController';
 import { 
   createCategory, 
   updateCategory, 
@@ -13,7 +13,7 @@ import {
 } from '../controllers/catalogAdminController';
 import { validateQuery } from '../middleware/validate';
 import { SearchQuerySchema } from '../schemas';
-import { requireAuth } from '../middleware/auth';
+import { requireStaffPermission } from '../middleware/staffAuth';
 import multer from 'multer';
 
 const upload = multer({
@@ -23,25 +23,28 @@ const upload = multer({
 
 const router = Router();
 
+// Public catalog routes
 router.get('/search', searchRateLimiter, validateQuery(SearchQuerySchema), searchProducts);
+router.get('/products/slugs/popular', getPopularProductSlugs);
 router.get('/products/:slug', getProductBySlug);
 router.get('/categories', getCategories);
+
+// Staff Protected Catalog Management Routes
 router.post(
   '/categories/:id/image',
-  requireAuth(['manager', 'admin']),
+  requireStaffPermission('catalog:write'),
   upload.single('image'),
   uploadCategoryImage
 );
 
-// --- Admin Protected CRUD Routes ---
-router.post('/categories', requireAuth(['admin']), createCategory);
-router.put('/categories/:id', requireAuth(['admin']), updateCategory);
-router.delete('/categories/:id', requireAuth(['admin']), deleteCategory);
+router.post('/categories', requireStaffPermission('catalog:write'), createCategory);
+router.put('/categories/:id', requireStaffPermission('catalog:write'), updateCategory);
+router.delete('/categories/:id', requireStaffPermission('catalog:delete'), deleteCategory);
 
-router.get('/admin/products', requireAuth(['admin', 'manager']), getAdminProducts);
-router.get('/admin/products/:id', requireAuth(['admin', 'manager']), getAdminProductById);
-router.post('/products', requireAuth(['admin']), upload.array('images', 5), createProduct);
-router.put('/products/:id', requireAuth(['admin']), upload.array('images', 5), updateProduct);
-router.delete('/products/:id', requireAuth(['admin']), deleteProduct);
+router.get('/admin/products', requireStaffPermission('catalog:read'), getAdminProducts);
+router.get('/admin/products/:id', requireStaffPermission('catalog:read'), getAdminProductById);
+router.post('/products', requireStaffPermission('catalog:write'), upload.array('images', 5), createProduct);
+router.put('/products/:id', requireStaffPermission('catalog:write'), upload.array('images', 5), updateProduct);
+router.delete('/products/:id', requireStaffPermission('catalog:delete'), deleteProduct);
 
 export default router;

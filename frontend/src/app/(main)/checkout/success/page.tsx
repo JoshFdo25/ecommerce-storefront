@@ -1,9 +1,11 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef, Suspense } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
+import { Turnstile, type TurnstileInstance } from '@marsidev/react-turnstile';
 import { useCartStore } from '@/store/cart';
 import { useAuthStore } from '@/store/auth';
+import { useStaffAuthStore } from '@/store/staffAuth';
 import { apiClient } from '@/lib/api';
 import { CheckCircle, Loader2, ArrowRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -13,11 +15,19 @@ import { toast } from 'sonner';
 import { InputOTP, InputOTPGroup, InputOTPSlot } from '@/components/ui/input-otp';
 
 export default function CheckoutSuccessPage() {
+  return (
+    <Suspense fallback={<div className="min-h-screen flex flex-col items-center justify-center"><Loader2 className="w-8 h-8 animate-spin text-primary" /></div>}>
+      <CheckoutSuccessContent />
+    </Suspense>
+  );
+}
+
+function CheckoutSuccessContent() {
   const searchParams = useSearchParams();
   const paymentIntentId = searchParams.get('payment_intent');
   const router = useRouter();
   const { clearCart } = useCartStore();
-  const { isAuthenticated, login } = useAuthStore();
+  const { isAuthenticated, setAuth } = useAuthStore();
   
   const [loading, setLoading] = useState(true);
   
@@ -28,6 +38,8 @@ export default function CheckoutSuccessPage() {
   const [password, setPassword] = useState('');
   const [otp, setOtp] = useState('');
   const [isRegistering, setIsRegistering] = useState(false);
+  const [cfToken, setCfToken] = useState<string | null>(null);
+  const turnstileRef = useRef<TurnstileInstance | null>(null);
 
   useEffect(() => {
     // If no payment intent is present, someone probably just navigated here directly.
@@ -47,13 +59,18 @@ export default function CheckoutSuccessPage() {
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email || !password) return toast.error('Email and password are required');
+    if (!cfToken) return toast.error('Please complete the security check');
     
     setIsRegistering(true);
     try {
-      await apiClient.post('/auth/register', { email, password });
+      const normalizedEmail = email.trim().toLowerCase();
+      await apiClient.post('/auth/register', { email: normalizedEmail, password, cfToken });
+      setEmail(normalizedEmail);
       toast.success('Verification code sent to your email!');
       setStep(2);
     } catch (error: any) {
+      setCfToken(null);
+      turnstileRef.current?.reset();
       if (error.response?.status === 409) {
         setMode('login');
         toast.info('An account with this email exists. Please log in to link your order.');
@@ -70,18 +87,24 @@ export default function CheckoutSuccessPage() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email || !password) return toast.error('Email and password are required');
+    if (!cfToken) return toast.error('Please complete the security check');
     
     setIsRegistering(true);
     try {
+      const normalizedEmail = email.trim().toLowerCase();
       const res = await apiClient.post('/auth/login', { 
-        email, 
+        email: normalizedEmail, 
         password,
-        paymentIntentId 
+        paymentIntentId,
+        cfToken
       });
-      useAuthStore.setState({ isAuthenticated: true, user: res.data.user });
+      useStaffAuthStore.getState().setStaff(null);
+      setAuth(res.data.user);
       toast.success('Successfully logged in and linked order!');
       setTimeout(() => router.push('/profile'), 1500);
     } catch (error: any) {
+      setCfToken(null);
+      turnstileRef.current?.reset();
       toast.error('Login failed', {
         description: error.response?.data?.error || 'Invalid credentials'
       });
@@ -96,9 +119,11 @@ export default function CheckoutSuccessPage() {
     
     setIsRegistering(true);
     try {
-      const res = await apiClient.post('/auth/verify-email', { email, otp, paymentIntentId });
-      // Authenticate in zustand
-      useAuthStore.setState({ isAuthenticated: true, user: res.data.user });
+      const normalizedEmail = email.trim().toLowerCase();
+      const res = await apiClient.post('/auth/verify-email', { email: normalizedEmail, otp, paymentIntentId });
+      // Authenticate in zustand and clear any stale staff session
+      useStaffAuthStore.getState().setStaff(null);
+      setAuth(res.data.user);
       toast.success('Account created successfully!');
       
       // Guest orders are now linked! 
@@ -174,7 +199,16 @@ export default function CheckoutSuccessPage() {
                   required 
                 />
               </div>
-              <Button type="submit" className="w-full" disabled={isRegistering}>
+              <div className="flex justify-center py-2">
+                <Turnstile
+                  ref={turnstileRef}
+                  siteKey={process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY!}
+                  onSuccess={(token) => setCfToken(token)}
+                  onExpire={() => setCfToken(null)}
+                  onError={() => setCfToken(null)}
+                />
+              </div>
+              <Button type="submit" className="w-full" disabled={isRegistering || !cfToken}>
                 {isRegistering ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}
                 {mode === 'register' ? 'Create Account' : 'Log In & Link Order'}
                 <ArrowRight className="w-4 h-4 ml-2" />

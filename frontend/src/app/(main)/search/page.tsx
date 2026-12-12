@@ -1,20 +1,15 @@
-'use client';
-
-import { Suspense } from 'react';
-import { useSearchParams } from 'next/navigation';
 import { formatCurrency } from '@/lib/utils';
-import { Button } from '@/components/ui/button';
-import { Sheet, SheetContent, SheetTrigger, SheetTitle } from '@/components/ui/sheet';
-import { Filter, ChevronRight, Search, Loader2, ChevronLeft } from 'lucide-react';
+import { ChevronRight, Search } from 'lucide-react';
 import Link from 'next/link';
-import Image from 'next/image';
-import { useSearch } from '@/hooks/useSearch';
-import { useState, useEffect } from 'react';
+import { ImageWithFallback } from '@/components/ui/image-with-fallback';
+import { SortDropdown } from '@/components/catalog/SortDropdown';
+import { FilterSidebar } from '@/components/catalog/FilterSidebar';
+import { PaginationControls } from '@/components/catalog/PaginationControls';
 
 function Hit({ hit }: { hit: any }) {
   const imageUrl = Array.isArray(hit.images) && hit.images.length > 0
     ? hit.images[0]
-    : 'https://via.placeholder.com/400';
+    : '';
 
   return (
     <Link href={`/product/${hit.slug}`} className="group block h-full">
@@ -25,12 +20,12 @@ function Hit({ hit }: { hit: any }) {
           </div>
         )}
         <div className="aspect-square relative overflow-hidden bg-zinc-100 rounded-t-2xl">
-          <Image
+          <ImageWithFallback
             src={imageUrl}
             alt={hit.name}
             fill
             sizes="(max-width: 768px) 100vw, (max-width: 1200px) 50vw, 33vw"
-            priority
+            loading="lazy"
             className="object-cover transition-transform duration-500 ease-out group-hover:scale-105"
           />
         </div>
@@ -57,133 +52,80 @@ function Hit({ hit }: { hit: any }) {
   );
 }
 
-function ProductSkeleton() {
-  return (
-    <div className="border border-border rounded-xl overflow-hidden bg-card h-full flex flex-col animate-pulse">
-      <div className="aspect-square relative bg-muted" />
-      <div className="p-4 flex flex-col flex-grow justify-between">
-        <div>
-          <div className="h-6 bg-muted/60 rounded w-3/4 mb-3" />
-          <div className="h-4 bg-muted/60 rounded w-full mb-1" />
-          <div className="h-4 bg-muted/60 rounded w-5/6" />
-        </div>
-        <div className="mt-4">
-          <div className="h-6 bg-muted/60 rounded w-1/4" />
-        </div>
-      </div>
-    </div>
-  );
-}
+export default async function SearchPage({ searchParams }: { searchParams: Promise<any> }) {
+  const resolvedParams = await searchParams;
+  const q = resolvedParams.q || '';
 
-function SearchContent() {
-  const searchParams = useSearchParams();
-  const query = searchParams.get('q') || '';
-  
-  const [cursorHistory, setCursorHistory] = useState<string[]>([]);
-  
-  const { data, isLoading, isFetching, params, setParams } = useSearch({ 
-    q: query, 
-    limit: 12 
+  const queryParams = new URLSearchParams();
+  queryParams.set('q', String(q));
+  queryParams.set('limit', '12');
+  if (resolvedParams.categorySlug) queryParams.set('categorySlug', String(resolvedParams.categorySlug));
+  if (resolvedParams.categoryId) queryParams.set('categoryId', String(resolvedParams.categoryId));
+  if (resolvedParams.minPrice) queryParams.set('minPrice', String(resolvedParams.minPrice));
+  if (resolvedParams.maxPrice) queryParams.set('maxPrice', String(resolvedParams.maxPrice));
+  if (resolvedParams.sort) queryParams.set('sort', String(resolvedParams.sort));
+  if (resolvedParams.page) queryParams.set('page', String(resolvedParams.page));
+  if (resolvedParams.attributes) queryParams.set('attributes', String(resolvedParams.attributes));
+
+  const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/catalog/search?${queryParams.toString()}`, {
+    next: { tags: ['catalog'] }
   });
 
-  // Keep query sync if URL changes
-  useEffect(() => {
-    setParams(p => ({ ...p, q: query, cursor: undefined }));
-    setCursorHistory([]); // Reset pagination on new query
-  }, [query, setParams]);
-
-  const hasNoResults = !isLoading && (!data?.hits || data.hits.length === 0);
-
-  const handleNextPage = () => {
-    if (data?.nextCursor) {
-      setCursorHistory(prev => [...prev, params.cursor || '']);
-      setParams(p => ({ ...p, cursor: data.nextCursor }));
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-  };
-
-  const handlePrevPage = () => {
-    if (cursorHistory.length > 0) {
-      const prevCursor = cursorHistory[cursorHistory.length - 1];
-      setCursorHistory(prev => prev.slice(0, -1));
-      setParams(p => ({ ...p, cursor: prevCursor || undefined }));
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-  };
+  const data = res.ok ? await res.json() : { hits: [], facets: {}, categoryFacets: [], totalPages: 0 };
+  const hasNoResults = !data?.hits || data.hits.length === 0;
 
   return (
-    <div className="min-h-screen bg-zinc-50/50 dark:bg-background">
-      {/* Top Header & Breadcrumbs */}
+    <div className="min-h-screen bg-zinc-50/50 dark:bg-background pb-20">
+      {/* Header & Breadcrumb */}
       <div className="bg-background border-b border-border/40">
-        <div className="container mx-auto px-4 py-8">
+        <div className="max-w-7xl mx-auto px-4 py-8">
           <nav className="flex items-center text-sm text-muted-foreground mb-4">
             <Link href="/" className="hover:text-primary transition-colors">Home</Link>
             <ChevronRight className="w-4 h-4 mx-1" />
-            <span className="text-foreground font-medium">Search</span>
+            <span className="text-foreground font-medium">Search Results</span>
           </nav>
-          <h1 className="text-3xl font-extrabold tracking-tight text-foreground flex items-center gap-4">
-            Search results for "{query}"
-            {isFetching && !isLoading && <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />}
+          <h1 className="text-3xl lg:text-4xl font-extrabold tracking-tight text-foreground">
+            Results for "{q}"
           </h1>
+          {/* <p className="text-muted-foreground mt-2 max-w-2xl">
+            {data.hits.length} products found matching your criteria.
+          </p> */}
         </div>
       </div>
 
-      <div className="container mx-auto px-4 py-8">
-        <div className="flex flex-col md:flex-row gap-8">
-          {/* Mobile Filter Button (Sheet) */}
-          <div className="md:hidden mb-4">
-            <Sheet>
-              <SheetTrigger render={
-                <Button variant="outline" className="w-full flex items-center gap-2">
-                  <Filter className="w-4 h-4" />
-                  Filters
-                </Button>
-              } />
-              <SheetContent side="left" className="w-[300px] sm:w-[400px]">
-                <SheetTitle className="mb-4">Filters</SheetTitle>
-                <div className="space-y-6 text-sm text-muted-foreground">
-                  Dynamic filters coming soon...
-                </div>
-              </SheetContent>
-            </Sheet>
-          </div>
-
-          {/* Desktop Sidebar */}
-          <aside className="hidden md:block w-64 flex-shrink-0">
-            <div className="sticky top-28 bg-card rounded-2xl border border-border/50 p-6 shadow-sm">
-              <div className="flex items-center justify-between mb-6">
-                <h3 className="font-semibold text-lg">Filters</h3>
-                <Button variant="ghost" className="text-xs text-muted-foreground h-auto p-0">Reset</Button>
-              </div>
-
-              <div className="space-y-6 text-sm text-muted-foreground">
-                  Dynamic filters coming soon...
-              </div>
-            </div>
-          </aside>
+      <div className="max-w-7xl mx-auto px-4 py-8">
+        <div className="flex flex-col md:flex-row gap-8 items-start">
+          <FilterSidebar
+            facets={data.facets || {}}
+            categoryFacets={data.categoryFacets || []}
+            showCategoryFilter={true}
+            priceRange={data.priceRange}
+          />
 
           {/* Main Content */}
-          <main className="flex-1">
-            <div className="mb-8">
-              {isLoading && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-                  {Array.from({ length: 8 }).map((_, i) => (
-                    <ProductSkeleton key={i} />
-                  ))}
-                </div>
-              )}
+          <main className="flex-1 w-full">
+            <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center mb-6 gap-4">
+              <span className="text-sm text-muted-foreground">
+                {data.hits.length} products found
+              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-medium whitespace-nowrap">Sort by:</span>
+                <SortDropdown isSearch={true} />
+              </div>
+            </div>
 
+            <div className="mb-8">
               {hasNoResults && (
                 <div className="flex flex-col items-center justify-center py-20 bg-card border border-border/50 rounded-2xl">
                   <Search className="w-12 h-12 text-muted-foreground mb-4 opacity-50" />
                   <h2 className="text-xl font-semibold mb-2">No products found</h2>
-                  <p className="text-muted-foreground">Try adjusting your filters or search query.</p>
+                  <p className="text-muted-foreground">Try adjusting your search or filters.</p>
                 </div>
               )}
 
-              {!isLoading && !hasNoResults && (
+              {!hasNoResults && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-                  {data?.hits.map((hit: any) => (
+                  {data.hits.map((hit: any) => (
                     <div key={hit.id} className="h-full">
                       <Hit hit={hit} />
                     </div>
@@ -192,45 +134,13 @@ function SearchContent() {
               )}
             </div>
 
-            {/* Keyset Pagination */}
-            {!isLoading && !hasNoResults && (
-              <div className="mt-8 flex justify-center gap-4">
-                <Button 
-                  variant="outline" 
-                  onClick={handlePrevPage}
-                  disabled={cursorHistory.length === 0}
-                  className="w-32 flex items-center justify-center gap-2"
-                >
-                  <ChevronLeft className="w-4 h-4" /> Previous
-                </Button>
-                
-                <Button 
-                  variant="outline" 
-                  onClick={handleNextPage}
-                  disabled={!data?.nextCursor}
-                  className="w-32 flex items-center justify-center gap-2"
-                >
-                  Next <ChevronRight className="w-4 h-4" />
-                </Button>
-              </div>
+            {/* Pagination */}
+            {!hasNoResults && data.totalPages > 1 && (
+              <PaginationControls totalPages={data.totalPages} />
             )}
           </main>
         </div>
       </div>
     </div>
-  );
-}
-
-export default function SearchPage() {
-  return (
-    <Suspense
-      fallback={
-        <div className="min-h-screen bg-zinc-50/50 dark:bg-background flex items-center justify-center">
-          <Loader2 className="w-8 h-8 animate-spin text-muted-foreground" />
-        </div>
-      }
-    >
-      <SearchContent />
-    </Suspense>
   );
 }

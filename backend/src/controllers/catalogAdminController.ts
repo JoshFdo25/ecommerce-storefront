@@ -1,12 +1,14 @@
 import { Request, Response } from 'express';
 import { db } from '../db';
 import { categories, products } from '../db/schema';
-import { eq } from 'drizzle-orm';
+import { eq, sql, and, desc, asc } from 'drizzle-orm';
 import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
 import DOMPurify from 'isomorphic-dompurify';
 import { z } from 'zod';
-import { withUserTransaction } from '../db/utils';
+import { withStaffTransaction } from '../db/utils';
+import { bumpCatalogVersion, triggerFrontendRevalidation } from '../lib/cache';
+import { canonicalizeProductAttributes, toSmartTitleCase } from '../utils/attributeUtils';
 const supabaseUrl = process.env.SUPABASE_URL!;
 const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
 const supabase = createClient(supabaseUrl, supabaseKey);
@@ -17,12 +19,22 @@ const CategorySchema = z.object({
     name: z.string().min(1),
     slug: z.string().min(1),
     parentId: z.string().uuid().optional().nullable(),
+    attributeTemplate: z.array(z.string()).optional(),
 });
 
 export const createCategory = async (req: Request, res: Response) => {
     try {
         const validatedData = CategorySchema.parse(req.body);
+        if (validatedData.attributeTemplate) {
+            validatedData.attributeTemplate = validatedData.attributeTemplate
+                .map(k => toSmartTitleCase(k.trim()))
+                .filter(Boolean);
+        }
         const [category] = await db.insert(categories).values(validatedData).returning();
+        
+        await bumpCatalogVersion();
+        triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
+        
         return res.status(201).json(category);
     } catch (error: any) {
         if (error instanceof z.ZodError) return res.status(400).json({ error: error.errors });
@@ -36,6 +48,11 @@ export const updateCategory = async (req: Request, res: Response) => {
     try {
         const { id } = req.params;
         const validatedData = CategorySchema.partial().parse(req.body);
+        if (validatedData.attributeTemplate) {
+            validatedData.attributeTemplate = validatedData.attributeTemplate
+                .map(k => toSmartTitleCase(k.trim()))
+                .filter(Boolean);
+        }
         
         const [category] = await db.update(categories)
             .set(validatedData)
@@ -43,6 +60,10 @@ export const updateCategory = async (req: Request, res: Response) => {
             .returning();
             
         if (!category) return res.status(404).json({ error: 'Category not found' });
+        
+        await bumpCatalogVersion();
+        triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
+
         return res.json(category);
     } catch (error: any) {
         if (error instanceof z.ZodError) return res.status(400).json({ error: error.errors });
@@ -77,6 +98,10 @@ export const deleteCategory = async (req: Request, res: Response) => {
         }
 
         await db.delete(categories).where(eq(categories.id, id));
+        
+        await bumpCatalogVersion();
+        triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
+
         return res.json({ message: 'Category deleted successfully' });
     } catch (error) {
         console.error('Delete category error:', error);
@@ -92,6 +117,7 @@ const ProductSchema = z.object({
     description: z.string().optional(),
     price: z.coerce.number().int().min(0),
     stockQuantity: z.coerce.number().int().min(0),
+    maxPerOrder: z.coerce.number().int().min(1).nullable().optional(),
     categoryId: z.string().uuid().nullable().optional(),
     attributes: z.string().optional(), // JSON string
     existingImages: z.string().optional(), // JSON string array for PUT order mapping
@@ -125,15 +151,18 @@ export const createProduct = async (req: Request, res: Response) => {
         const { existingImages, attributes, description, ...productData } = validatedData;
         const userId = (req as any).user.id;
 
-        // XSS sanitization
+        // XSS sanitization & Attribute Canonicalization
         const safeDescription = description ? DOMPurify.sanitize(description) : null;
         const parsedAttributes = attributes ? JSON.parse(attributes) : null;
+        const canonicalAttributes = parsedAttributes 
+            ? await canonicalizeProductAttributes(parsedAttributes, productData.categoryId) 
+            : null;
 
-        const result = await withUserTransaction(userId, async (tx) => {
+        const result = await withStaffTransaction(userId, async (tx) => {
             const [newProduct] = await tx.insert(products).values({
                 ...productData,
                 description: safeDescription,
-                attributes: parsedAttributes,
+                attributes: canonicalAttributes,
                 images: []
             }).returning();
 
@@ -148,7 +177,8 @@ export const createProduct = async (req: Request, res: Response) => {
             return { ...newProduct, images: imageUrls };
         });
 
-
+        await bumpCatalogVersion();
+        triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
 
         return res.status(201).json(result);
     } catch (error: any) {
@@ -169,7 +199,7 @@ export const updateProduct = async (req: Request, res: Response) => {
         const safeDescription = description ? DOMPurify.sanitize(description) : undefined;
         const parsedAttributes = attributes ? JSON.parse(attributes) : undefined;
 
-        const result = await withUserTransaction(userId, async (tx) => {
+        const result = await withStaffTransaction(userId, async (tx) => {
             const [oldProduct] = await tx.select().from(products).where(eq(products.id, id));
             if (!oldProduct) return res.status(404).json({ error: 'Product not found' });
 
@@ -214,14 +244,19 @@ export const updateProduct = async (req: Request, res: Response) => {
 
             const updatePayload: any = { ...productData };
             if (safeDescription !== undefined) updatePayload.description = safeDescription;
-            if (parsedAttributes !== undefined) updatePayload.attributes = parsedAttributes;
+            if (parsedAttributes !== undefined) {
+                const targetCategoryId = productData.categoryId !== undefined ? productData.categoryId : oldProduct.categoryId;
+                const canonicalAttributes = await canonicalizeProductAttributes(parsedAttributes, targetCategoryId);
+                updatePayload.attributes = canonicalAttributes;
+            }
             updatePayload.images = finalImageOrder;
 
             const [updatedProduct] = await tx.update(products).set(updatePayload).where(eq(products.id, id)).returning();
             return updatedProduct;
         });
 
-
+        await bumpCatalogVersion();
+        triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
 
         return res.json(result);
     } catch (error: any) {
@@ -236,7 +271,7 @@ export const deleteProduct = async (req: Request, res: Response) => {
         const { id } = req.params;
         const userId = (req as any).user.id;
 
-        await withUserTransaction(userId, async (tx) => {
+        await withStaffTransaction(userId, async (tx) => {
             const [oldProduct] = await tx.select().from(products).where(eq(products.id, id));
             if (!oldProduct) return res.status(404).json({ error: 'Product not found' });
 
@@ -258,7 +293,8 @@ export const deleteProduct = async (req: Request, res: Response) => {
             return true;
         });
 
-
+        await bumpCatalogVersion();
+        triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
 
         return res.json({ message: 'Product soft-deleted and images cleaned up' });
     } catch (error) {
@@ -269,7 +305,34 @@ export const deleteProduct = async (req: Request, res: Response) => {
 
 export const getAdminProducts = async (req: Request, res: Response) => {
     try {
-        const allProducts = await db.select({
+        const page = parseInt(req.query.page as string) || 1;
+        const limit = parseInt(req.query.limit as string) || 10;
+        const search = req.query.search as string || '';
+        const sort = req.query.sort as string || 'createdAt';
+        const order = req.query.order as string || 'desc';
+        
+        const offset = (page - 1) * limit;
+
+        // Base conditions: only fetch active products
+        const conditions = [eq(products.isActive, true)];
+
+        if (search.trim()) {
+            // Apply Postgres Full-Text Search
+            const formattedQuery = search.trim().split(/\s+/).join(' & ');
+            conditions.push(sql`to_tsvector('english', ${products.name} || ' ' || coalesce(${products.description}, '')) @@ to_tsquery('english', ${formattedQuery})`);
+        }
+
+        const whereClause = and(...conditions);
+
+        let sortColumn = products.createdAt;
+        if (sort === 'price') sortColumn = products.price;
+        else if (sort === 'name') sortColumn = products.name;
+        else if (sort === 'stockQuantity') sortColumn = products.stockQuantity;
+
+        const orderFn = order === 'asc' ? asc : desc;
+
+        // Fetch products with LEFT JOIN on categories
+        const paginatedProducts = await db.select({
             id: products.id,
             name: products.name,
             slug: products.slug,
@@ -277,10 +340,31 @@ export const getAdminProducts = async (req: Request, res: Response) => {
             stockQuantity: products.stockQuantity,
             images: products.images,
             categoryId: products.categoryId,
-            isActive: products.isActive
-        }).from(products).where(eq(products.isActive, true));
+            categoryName: categories.name,
+            isActive: products.isActive,
+            createdAt: products.createdAt,
+        })
+        .from(products)
+        .leftJoin(categories, eq(products.categoryId, categories.id))
+        .where(whereClause)
+        .orderBy(orderFn(sortColumn))
+        .limit(limit)
+        .offset(offset);
 
-        return res.json({ products: allProducts });
+        // Fetch total count for pagination
+        const [totalCountResult] = await db.select({ count: sql<number>`cast(count(*) as integer)` })
+            .from(products)
+            .where(whereClause);
+            
+        const total = totalCountResult?.count || 0;
+        const totalPages = Math.ceil(total / limit);
+
+        return res.json({ 
+            products: paginatedProducts,
+            total,
+            page,
+            totalPages
+        });
     } catch (error) {
         console.error('Get admin products error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });

@@ -4,7 +4,7 @@ import { Footer } from "@/components/layout/Footer";
 async function getCategories() {
   try {
     const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000/api/v1'}/catalog/categories`, {
-      next: { revalidate: 3600 } // Cache for 1 hour
+      next: { tags: ['categories'] } // Cache indefinitely, managed by on-demand webhook
     });
     if (!res.ok) throw new Error('Failed to fetch categories');
     return await res.json();

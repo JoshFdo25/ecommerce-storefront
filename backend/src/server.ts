@@ -16,11 +16,28 @@ import profileRoutes from './routes/profileRoutes';
 import productRoutes from './routes/productRoutes';
 import adminRoutes from './routes/adminRoutes';
 import { startInventorySweeper } from './jobs/inventorySweeper';
+import { RedisRateLimitStore } from './lib/rateLimitStore';
+import { assertJwtSecretsConfigured } from './lib/jwt';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env.local') });
+assertJwtSecretsConfigured();
 
 const app = express();
 const port = process.env.PORT || 5000;
+
+// Trust the first reverse proxy hop (Render, Railway, Fly.io, Cloudflare, NGINX)
+// so req.ip reflects the real client IP for rate limiting & Turnstile verification.
+// Override with TRUST_PROXY env var (e.g. '1', '2', 'loopback', or 'false').
+const trustProxyEnv = process.env.TRUST_PROXY;
+if (trustProxyEnv === 'false' || trustProxyEnv === '0') {
+    app.set('trust proxy', false);
+} else if (trustProxyEnv && /^\d+$/.test(trustProxyEnv)) {
+    app.set('trust proxy', parseInt(trustProxyEnv, 10));
+} else if (trustProxyEnv) {
+    app.set('trust proxy', trustProxyEnv);
+} else {
+    app.set('trust proxy', 1);
+}
 
 // Security & Middlewares
 app.use(helmet());
@@ -46,6 +63,7 @@ const apiLimiter = rateLimit({
     max: process.env.NODE_ENV === 'development' ? 10000 : 1000, // 1000 requests per IP per 15 mins
     standardHeaders: true,
     legacyHeaders: false,
+    store: new RedisRateLimitStore({ prefix: 'rl:api:' }),
 });
 app.use('/api/v1/', apiLimiter);
 
@@ -58,6 +76,7 @@ app.use('/api/v1/catalog', catalogRoutes);
 app.use('/api/v1/profile', profileRoutes);
 app.use('/api/v1/products', productRoutes);
 app.use('/api/v1/admin', adminRoutes);
+app.use('/api/v1/staff', adminRoutes);
 
 // Healthcheck
 app.get('/api/v1/health', (req, res) => {

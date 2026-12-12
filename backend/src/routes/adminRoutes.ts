@@ -1,28 +1,44 @@
 import { Router } from 'express';
-import { requireAuth } from '../middleware/auth';
+import { requireStaffAuth, requireStaffPermission } from '../middleware/staffAuth';
+import { validateRequest } from '../middleware/validate';
+import { CreateInviteSchema, UpdateMemberSchema } from '../schemas';
+import staffAuthRoutes from './staffAuthRoutes';
 import { 
     getAnalytics, 
     getOrders, 
     updateOrderStatus, 
     getCustomers, 
     deleteCustomer, 
-    createInvite 
+    createInvite,
+    getMembers,
+    updateMember,
+    deleteMember,
+    getAuditLogs
 } from '../controllers/adminController';
 
 const router = Router();
 
+// Staff Authentication sub-router (/api/v1/admin/auth/*)
+router.use('/auth', staffAuthRoutes);
+
 // Analytics
-router.get('/analytics', requireAuth(['admin', 'manager']), getAnalytics);
+router.get('/analytics', requireStaffPermission('analytics:read'), getAnalytics);
 
 // Orders
-router.get('/orders', requireAuth(['admin', 'manager']), getOrders);
-router.put('/orders/:id/status', requireAuth(['admin', 'manager']), updateOrderStatus);
+router.get('/orders', requireStaffPermission('orders:read'), getOrders);
+router.put('/orders/:id/status', requireStaffPermission('orders:write'), updateOrderStatus);
 
-// Customers (Admin only)
-router.get('/customers', requireAuth(['admin']), getCustomers);
-router.delete('/customers/:id', requireAuth(['admin']), deleteCustomer);
+// Customers
+router.get('/customers', requireStaffPermission('customers:read'), getCustomers);
+router.delete('/customers/:id', requireStaffAuth(['admin']), deleteCustomer);
 
-// Staff Provisioning (Admin only)
-router.post('/invites', requireAuth(['admin']), createInvite);
+// Staff Provisioning & Team Management (Admin only)
+router.post('/invites', requireStaffAuth(['admin']), validateRequest(CreateInviteSchema), createInvite);
+router.get('/members', requireStaffAuth(['admin']), getMembers);
+router.put('/members/:id', requireStaffAuth(['admin']), validateRequest(UpdateMemberSchema), updateMember);
+router.delete('/members/:id', requireStaffAuth(['admin']), deleteMember);
+
+// Administrative Audit Trail (Admin only)
+router.get('/audit-logs', requireStaffAuth(['admin']), getAuditLogs);
 
 export default router;

@@ -1,9 +1,9 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
-import { Turnstile } from '@marsidev/react-turnstile';
+import { Turnstile, type TurnstileInstance } from '@marsidev/react-turnstile';
 import Link from 'next/link';
 import { toast } from 'sonner';
 import { motion } from 'framer-motion';
@@ -15,6 +15,7 @@ import { apiClient } from '@/lib/api';
 
 export default function ForgotPasswordPage() {
   const [token, setToken] = useState<string | null>(null);
+  const turnstileRef = useRef<TurnstileInstance | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isMounted, setIsMounted] = useState(false);
   const [isSubmitted, setIsSubmitted] = useState(false);
@@ -49,6 +50,8 @@ export default function ForgotPasswordPage() {
       setIsSubmitted(true);
       toast.success('Reset link sent!');
     } catch (error: any) {
+      setToken(null);
+      turnstileRef.current?.reset();
       toast.error(error.response?.data?.error || 'Failed to send reset link');
     } finally {
       setIsLoading(false);
@@ -110,8 +113,11 @@ export default function ForgotPasswordPage() {
               {isMounted && (
                 <div className="absolute inset-0">
                   <Turnstile
+                    ref={turnstileRef}
                     siteKey={process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY!}
                     onSuccess={(token) => setToken(token)}
+                    onExpire={() => setToken(null)}
+                    onError={() => setToken(null)}
                   />
                 </div>
               )}

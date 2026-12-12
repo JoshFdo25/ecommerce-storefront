@@ -2,21 +2,50 @@ import { sql } from 'drizzle-orm';
 import { db } from './index';
 
 /**
- * Executes a transaction while setting the PostgreSQL configuration for the current RLS context.
- * This is crucial for Supabase RLS policies to evaluate `auth.uid()` correctly.
- * 
- * @param userId - The UUID of the authenticated user
+ * Executes a transaction while dropping to the non-bypass `storefront_rls` role
+ * and setting the PostgreSQL configuration for Customer RLS context.
+ * `SET LOCAL ROLE` automatically reverts on commit/rollback (safe for connection pooling).
+ *
+ * @param customerId - The UUID of the authenticated customer
  * @param callback - The transaction callback to execute
  */
-export async function withUserTransaction<T>(
-    userId: string,
+export async function withCustomerTransaction<T>(
+    customerId: string,
     callback: (tx: any) => Promise<T>
 ): Promise<T> {
     return await db.transaction(async (tx) => {
-        // Set the user ID in the transaction scope for RLS policies
-        // true = local to this transaction only
-        await tx.execute(sql`SELECT set_config('request.jwt.claim.sub', ${userId}, true)`);
-        
+        await tx.execute(sql`SET LOCAL ROLE storefront_rls`);
+        await tx.execute(sql`
+            SELECT set_config('request.jwt.claim.sub', ${customerId}, true),
+                   set_config('request.jwt.claim.entity_type', 'customer', true)
+        `);
         return await callback(tx);
     });
 }
+
+/**
+ * Executes a transaction while dropping to the non-bypass `storefront_rls` role
+ * and setting the PostgreSQL configuration for Staff RLS context.
+ * `SET LOCAL ROLE` automatically reverts on commit/rollback (safe for connection pooling).
+ *
+ * @param staffId - The UUID of the authenticated staff member
+ * @param callback - The transaction callback to execute
+ */
+export async function withStaffTransaction<T>(
+    staffId: string,
+    callback: (tx: any) => Promise<T>
+): Promise<T> {
+    return await db.transaction(async (tx) => {
+        await tx.execute(sql`SET LOCAL ROLE storefront_rls`);
+        await tx.execute(sql`
+            SELECT set_config('request.jwt.claim.sub', ${staffId}, true),
+                   set_config('request.jwt.claim.entity_type', 'staff', true)
+        `);
+        return await callback(tx);
+    });
+}
+
+/**
+ * Legacy compatibility alias for withCustomerTransaction
+ */
+export const withUserTransaction = withCustomerTransaction;

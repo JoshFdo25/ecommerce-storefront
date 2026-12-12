@@ -2,12 +2,13 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { apiClient } from '../lib/api';
 
-interface User {
+export interface User {
   id: string;
   role: string;
   avatarUrl?: string | null;
   firstName?: string | null;
   lastName?: string | null;
+  email?: string;
 }
 
 interface AuthState {
@@ -15,7 +16,7 @@ interface AuthState {
   user: User | null;
   setAuth: (user: User | null) => void;
   updateUser: (data: Partial<User>) => void;
-  logout: () => void;
+  logout: () => Promise<void>;
 }
 
 export const useAuthStore = create<AuthState>()(
@@ -26,21 +27,17 @@ export const useAuthStore = create<AuthState>()(
       setAuth: (user) => set({ isAuthenticated: !!user, user }),
       updateUser: (data) => set((state) => ({ user: state.user ? { ...state.user, ...data } : null })),
       logout: async () => {
+        // Clear local state first so persisted localStorage updates synchronously before any redirect
+        set({ isAuthenticated: false, user: null });
         try {
-          const state = useAuthStore.getState();
-          if (state.isAuthenticated) {
-            await apiClient.post('/auth/logout');
-          }
+          await apiClient.post('/auth/logout', undefined, { timeout: 3000 });
         } catch (error) {
-          // Backend logout might fail if the token is already expired/missing.
-          // This is expected and not an actionable error, so we swallow it quietly.
-        } finally {
-          set({ isAuthenticated: false, user: null });
+          // Ignore network or backend errors on logout; local state is already cleared
         }
       },
     }),
     {
-      name: 'auth-storage', // unique name
+      name: 'auth-storage',
       storage: createJSONStorage(() => localStorage), 
     }
   )

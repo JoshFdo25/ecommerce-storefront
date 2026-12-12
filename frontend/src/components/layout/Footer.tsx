@@ -6,8 +6,8 @@ import { usePathname } from 'next/navigation';
 export function Footer() {
   const pathname = usePathname();
   
-  // Hide the footer on app-like dashboard pages to maximize focus and screen real estate
-  const isAppRoute = pathname?.startsWith('/profile') || pathname?.startsWith('/dashboard');
+  // Hide the footer on app-like dashboard and staff portal pages to maximize focus and screen real estate
+  const isAppRoute = pathname?.startsWith('/profile') || pathname?.startsWith('/staff') || pathname?.startsWith('/dashboard');
 
   if (isAppRoute) {
     return null;

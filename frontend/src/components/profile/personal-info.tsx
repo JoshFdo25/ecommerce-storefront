@@ -17,9 +17,9 @@ import { AvatarUpload } from './avatar-upload';
 import { AddressBook } from './address-book';
 
 const profileSchema = z.object({
-  firstName: z.string().min(2, 'First name must be at least 2 characters').optional().nullable(),
-  lastName: z.string().min(2, 'Last name must be at least 2 characters').optional().nullable(),
-  phone: z.string().optional().nullable(),
+  firstName: z.string().min(2, 'First name must be at least 2 characters').or(z.literal('')).optional().nullable(),
+  lastName: z.string().min(2, 'Last name must be at least 2 characters').or(z.literal('')).optional().nullable(),
+  phone: z.string().max(30, 'Phone number is too long').or(z.literal('')).optional().nullable(),
 });
 
 type ProfileFormValues = z.infer<typeof profileSchema>;
@@ -84,11 +84,10 @@ export function PersonalInfo() {
   const handleAddressesChange = async (newAddresses: any[]) => {
     setShippingAddress(newAddresses);
     try {
-      // Save just the addresses back to backend immediately for good UX
-      const currentValues = await apiClient.get('/profile').then(res => res.data);
-      await apiClient.put('/profile', { ...currentValues, shippingAddress: newAddresses });
+      await apiClient.put('/profile', { shippingAddress: newAddresses });
       toast.success('Address book updated');
     } catch (error) {
+      console.error('Failed to update addresses', error);
       toast.error('Failed to update addresses');
     }
   };
