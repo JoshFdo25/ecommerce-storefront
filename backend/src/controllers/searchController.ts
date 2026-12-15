@@ -2,27 +2,45 @@ import { Request, Response, NextFunction } from 'express';
 import { db } from '../db';
 import { products, categories } from '../db/schema';
 import { eq, sql, and, desc, asc, inArray } from 'drizzle-orm';
-import Redis from 'ioredis';
+import { redisClient } from '../lib/redis';
 import { getCatalogVersion } from '../lib/cache';
 import { computeCanonicalFacets } from '../utils/attributeUtils';
 
-const redis = new Redis(process.env.UPSTASH_REDIS_URL || process.env.REDIS_URL || '');
+// Atomic fixed-window rate limiter + piggybacked catalog_version read in a single TLS round-trip.
+// Sets EXPIRE only when the window key is first created (or missing TTL), avoiding sliding-window resets.
+const SEARCH_RATE_LIMIT_LUA = `
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+else
+    local ttl = redis.call("TTL", KEYS[1])
+    if ttl < 0 then
+        redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+    end
+end
+local version = redis.call("GET", KEYS[2])
+if not version then
+    version = "1"
+end
+return { current, version }
+`;
 
-// Upstash Redis Rate Limiter Middleware (150 req / min) with piggybacked catalog_version lookup
+// Upstash Redis Rate Limiter Middleware (150 req / min, fixed window) with piggybacked catalog_version lookup
 export const searchRateLimiter = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const ip = req.ip || req.socket.remoteAddress || 'unknown';
         const key = `ratelimit:search:${ip}`;
-        
-        // Single atomic pipeline: INCR + EXPIRE + GET catalog_version (single round trip over TLS)
-        const pipeline = redis.pipeline();
-        pipeline.incr(key);
-        pipeline.expire(key, 60);
-        pipeline.get('catalog_version');
 
-        const results = await pipeline.exec();
-        const currentRequests = (results?.[0]?.[1] as number) || 1;
-        const catalogVersion = (results?.[2]?.[1] as string) || '1';
+        const result = (await redisClient.eval(
+            SEARCH_RATE_LIMIT_LUA,
+            2,
+            key,
+            'catalog_version',
+            '60'
+        )) as [number, string];
+
+        const currentRequests = Number(result?.[0]) || 1;
+        const catalogVersion = String(result?.[1] || '1');
 
         // Attach global version to request for searchProducts controller
         (req as any).catalogVersion = catalogVersion;
@@ -30,7 +48,7 @@ export const searchRateLimiter = async (req: Request, res: Response, next: NextF
         if (currentRequests > 150) {
             return res.status(429).json({ error: 'Too many requests, please try again later.' });
         }
-        
+
         next();
     } catch (error) {
         console.error('Rate Limiter Error:', error);
@@ -75,7 +93,7 @@ export const searchProducts = async (req: Request, res: Response) => {
         const cacheKey = `search:v${catalogVersion}:q=${normalizedQ}:cat=${categoryId || ''}:slug=${categorySlug || ''}:sub=${subcategorySlug || ''}:min=${minPrice || ''}:max=${maxPrice || ''}:attr=${normalizedAttributes}:sort=${sort || ''}:limit=${limitNum}:page=${pageNum}`;
 
         // 2. Check Redis Cache
-        const cachedRes = await redis.get(cacheKey);
+        const cachedRes = await redisClient.get(cacheKey);
         if (cachedRes) {
             return res.json(JSON.parse(cachedRes));
         }
@@ -388,7 +406,7 @@ export const searchProducts = async (req: Request, res: Response) => {
             currentCategory: currentCategoryMetadata || undefined
         };
 
-        await redis.set(cacheKey, JSON.stringify(responseData), 'EX', 60);
+        await redisClient.set(cacheKey, JSON.stringify(responseData), 'EX', 60);
 
         return res.json(responseData);
     } catch (error: any) {

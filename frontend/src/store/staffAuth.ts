@@ -10,6 +10,7 @@ export interface StaffUser {
   avatarUrl?: string | null;
   firstName?: string | null;
   lastName?: string | null;
+  totpEnabled?: boolean;
 }
 
 export const hasPermission = (staff: StaffUser | null, permission: string): boolean => {

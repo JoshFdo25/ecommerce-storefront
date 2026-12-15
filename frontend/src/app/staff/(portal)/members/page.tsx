@@ -54,6 +54,7 @@ import {
   Sparkles, 
   Check, 
   X,
+  KeyRound,
   Loader2 
 } from 'lucide-react';
 import { CreateInviteSchema, CreateInviteFormData, StaffPermissions, StaffPermission } from '@/lib/validations';
@@ -67,6 +68,7 @@ interface StaffMember {
   lastName: string | null;
   avatarUrl: string | null;
   isActive: boolean;
+  totpEnabled?: boolean;
   createdAt: string;
 }
 
@@ -242,6 +244,16 @@ export default function MembersDashboard() {
       fetchMembers();
     } catch (err: any) {
       toast.error(err.response?.data?.error || 'Failed to update account status');
+    }
+  };
+
+  const handleResetMemberMfa = async (member: StaffMember) => {
+    try {
+      await apiClient.delete(`/admin/members/${member.id}/mfa`);
+      toast.success(`Two-factor authentication reset for ${member.email}`);
+      fetchMembers();
+    } catch (err: any) {
+      toast.error(err.response?.data?.error || 'Failed to reset two-factor authentication');
     }
   };
 
@@ -492,15 +504,22 @@ export default function MembersDashboard() {
                         )}
                       </TableCell>
                       <TableCell>
-                        {member.isActive ? (
-                          <Badge className="bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-400 gap-1 text-xs">
-                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" /> Active
-                          </Badge>
-                        ) : (
-                          <Badge variant="destructive" className="gap-1 text-xs">
-                            <span className="w-1.5 h-1.5 rounded-full bg-destructive-foreground" /> Disabled
-                          </Badge>
-                        )}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {member.isActive ? (
+                            <Badge className="bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-400 gap-1 text-xs">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" /> Active
+                            </Badge>
+                          ) : (
+                            <Badge variant="destructive" className="gap-1 text-xs">
+                              <span className="w-1.5 h-1.5 rounded-full bg-destructive-foreground" /> Disabled
+                            </Badge>
+                          )}
+                          {member.totpEnabled && (
+                            <Badge variant="outline" className="gap-1 text-[10px] font-mono">
+                              <KeyRound className="w-2.5 h-2.5" /> 2FA
+                            </Badge>
+                          )}
+                        </div>
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground">
                         {format(new Date(member.createdAt), 'MMM dd, yyyy')}
@@ -516,6 +535,38 @@ export default function MembersDashboard() {
                             <Edit3 className="w-3.5 h-3.5 mr-1" />
                             Edit
                           </Button>
+
+                          {!isCurrentAdmin && member.totpEnabled && (
+                            <AlertDialog>
+                              <AlertDialogTrigger render={
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-8 text-xs text-amber-600 hover:text-amber-700"
+                                >
+                                  <KeyRound className="w-3.5 h-3.5 mr-1" />
+                                  Reset 2FA
+                                </Button>
+                              } />
+                              <AlertDialogContent>
+                                <AlertDialogHeader>
+                                  <AlertDialogTitle>Reset Two-Factor Authentication?</AlertDialogTitle>
+                                  <AlertDialogDescription>
+                                    This will disable 2FA, clear all recovery codes, and revoke active sessions for {member.email}. They will sign in with their password and can re-enroll 2FA afterward.
+                                  </AlertDialogDescription>
+                                </AlertDialogHeader>
+                                <AlertDialogFooter>
+                                  <AlertDialogCancel>Cancel</AlertDialogCancel>
+                                  <AlertDialogAction
+                                    onClick={() => handleResetMemberMfa(member)}
+                                    className="bg-amber-600 text-white hover:bg-amber-700"
+                                  >
+                                    Reset 2FA
+                                  </AlertDialogAction>
+                                </AlertDialogFooter>
+                              </AlertDialogContent>
+                            </AlertDialog>
+                          )}
 
                           {!isCurrentAdmin && (
                             <AlertDialog>

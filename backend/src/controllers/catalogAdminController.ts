@@ -1,5 +1,4 @@
 import { Request, Response } from 'express';
-import { db } from '../db';
 import { categories, products } from '../db/schema';
 import { eq, sql, and, desc, asc } from 'drizzle-orm';
 import { createClient } from '@supabase/supabase-js';
@@ -24,13 +23,20 @@ const CategorySchema = z.object({
 
 export const createCategory = async (req: Request, res: Response) => {
     try {
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
         const validatedData = CategorySchema.parse(req.body);
         if (validatedData.attributeTemplate) {
             validatedData.attributeTemplate = validatedData.attributeTemplate
                 .map(k => toSmartTitleCase(k.trim()))
                 .filter(Boolean);
         }
-        const [category] = await db.insert(categories).values(validatedData).returning();
+        const [category] = await withStaffTransaction(staffId, async (tx) => {
+            return await tx.insert(categories).values(validatedData).returning();
+        });
         
         await bumpCatalogVersion();
         triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
@@ -46,7 +52,12 @@ export const createCategory = async (req: Request, res: Response) => {
 
 export const updateCategory = async (req: Request, res: Response) => {
     try {
-        const { id } = req.params;
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const id = String(req.params.id);
         const validatedData = CategorySchema.partial().parse(req.body);
         if (validatedData.attributeTemplate) {
             validatedData.attributeTemplate = validatedData.attributeTemplate
@@ -54,10 +65,12 @@ export const updateCategory = async (req: Request, res: Response) => {
                 .filter(Boolean);
         }
         
-        const [category] = await db.update(categories)
-            .set(validatedData)
-            .where(eq(categories.id, id))
-            .returning();
+        const [category] = await withStaffTransaction(staffId, async (tx) => {
+            return await tx.update(categories)
+                .set(validatedData)
+                .where(eq(categories.id, id))
+                .returning();
+        });
             
         if (!category) return res.status(404).json({ error: 'Category not found' });
         
@@ -74,30 +87,40 @@ export const updateCategory = async (req: Request, res: Response) => {
 
 export const deleteCategory = async (req: Request, res: Response) => {
     try {
-        const { id } = req.params;
-
-        // 1. FK Safety Check
-        const linkedProducts = await db.select().from(products).where(eq(products.categoryId, id)).limit(1);
-        if (linkedProducts.length > 0) {
-            return res.status(400).json({ 
-                error: "Cannot delete category: Please reassign or delete the products linked to this category first." 
-            });
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
         }
 
-        // 2. Fetch category to delete its image if any
-        const [category] = await db.select().from(categories).where(eq(categories.id, id));
-        if (!category) return res.status(404).json({ error: 'Category not found' });
+        const id = String(req.params.id);
 
-        if (category.imageUrl) {
-            const urlObj = new URL(category.imageUrl);
+        const txResult = await withStaffTransaction(staffId, async (tx) => {
+            // 1. FK Safety Check
+            const linkedProducts = await tx.select({ id: products.id }).from(products).where(eq(products.categoryId, id)).limit(1);
+            if (linkedProducts.length > 0) {
+                return { status: 400 as const, error: "Cannot delete category: Please reassign or delete the products linked to this category first." };
+            }
+
+            // 2. Fetch and delete category atomically under staff RLS
+            const [category] = await tx.delete(categories).where(eq(categories.id, id)).returning();
+            if (!category) {
+                return { status: 404 as const, error: 'Category not found' };
+            }
+            return { status: 200 as const, category };
+        });
+
+        if (txResult.status !== 200) {
+            return res.status(txResult.status).json({ error: txResult.error });
+        }
+
+        if (txResult.category.imageUrl) {
+            const urlObj = new URL(txResult.category.imageUrl);
             const pathSegments = urlObj.pathname.split('/categories/');
             const oldPath = pathSegments.length > 1 ? pathSegments[1] : null;
             if (oldPath) {
                 await supabase.storage.from('categories').remove([oldPath]);
             }
         }
-
-        await db.delete(categories).where(eq(categories.id, id));
         
         await bumpCatalogVersion();
         triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
@@ -147,9 +170,13 @@ const processImage = async (buffer: Buffer, originalName: string, id: string) =>
 
 export const createProduct = async (req: Request, res: Response) => {
     try {
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
         const validatedData = ProductSchema.parse(req.body);
         const { existingImages, attributes, description, ...productData } = validatedData;
-        const userId = (req as any).user.id;
 
         // XSS sanitization & Attribute Canonicalization
         const safeDescription = description ? DOMPurify.sanitize(description) : null;
@@ -158,7 +185,7 @@ export const createProduct = async (req: Request, res: Response) => {
             ? await canonicalizeProductAttributes(parsedAttributes, productData.categoryId) 
             : null;
 
-        const result = await withStaffTransaction(userId, async (tx) => {
+        const result = await withStaffTransaction(staffId, async (tx) => {
             const [newProduct] = await tx.insert(products).values({
                 ...productData,
                 description: safeDescription,
@@ -191,17 +218,21 @@ export const createProduct = async (req: Request, res: Response) => {
 
 export const updateProduct = async (req: Request, res: Response) => {
     try {
-        const { id } = req.params;
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const id = String(req.params.id);
         const validatedData = ProductSchema.partial().parse(req.body);
         const { existingImages, attributes, description, ...productData } = validatedData;
-        const userId = (req as any).user.id;
 
         const safeDescription = description ? DOMPurify.sanitize(description) : undefined;
         const parsedAttributes = attributes ? JSON.parse(attributes) : undefined;
 
-        const result = await withStaffTransaction(userId, async (tx) => {
+        const txResult = await withStaffTransaction(staffId, async (tx) => {
             const [oldProduct] = await tx.select().from(products).where(eq(products.id, id));
-            if (!oldProduct) return res.status(404).json({ error: 'Product not found' });
+            if (!oldProduct) return { notFound: true as const };
 
             const oldImageUrls: string[] = Array.isArray(oldProduct.images) ? oldProduct.images : [];
             const requestedExistingUrls: string[] = existingImages ? JSON.parse(existingImages) : [];
@@ -252,13 +283,17 @@ export const updateProduct = async (req: Request, res: Response) => {
             updatePayload.images = finalImageOrder;
 
             const [updatedProduct] = await tx.update(products).set(updatePayload).where(eq(products.id, id)).returning();
-            return updatedProduct;
+            return { notFound: false as const, product: updatedProduct };
         });
+
+        if (txResult.notFound) {
+            return res.status(404).json({ error: 'Product not found' });
+        }
 
         await bumpCatalogVersion();
         triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
 
-        return res.json(result);
+        return res.json(txResult.product);
     } catch (error: any) {
         if (error instanceof z.ZodError) return res.status(400).json({ error: error.errors });
         console.error('Update product error:', error);
@@ -268,30 +303,38 @@ export const updateProduct = async (req: Request, res: Response) => {
 
 export const deleteProduct = async (req: Request, res: Response) => {
     try {
-        const { id } = req.params;
-        const userId = (req as any).user.id;
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
 
-        await withStaffTransaction(userId, async (tx) => {
+        const id = String(req.params.id);
+
+        const txResult = await withStaffTransaction(staffId, async (tx) => {
             const [oldProduct] = await tx.select().from(products).where(eq(products.id, id));
-            if (!oldProduct) return res.status(404).json({ error: 'Product not found' });
-
-            // Explicitly command Supabase Storage to cleanup
-            if (Array.isArray(oldProduct.images) && oldProduct.images.length > 0) {
-                const pathsToDelete = oldProduct.images.map((url: string) => {
-                    const urlObj = new URL(url);
-                    const segments = urlObj.pathname.split('/products/');
-                    return segments.length > 1 ? segments[1] : null;
-                }).filter(Boolean) as string[];
-
-                if (pathsToDelete.length > 0) {
-                    await supabase.storage.from('products').remove(pathsToDelete);
-                }
-            }
+            if (!oldProduct) return { notFound: true as const };
 
             // Soft delete
             await tx.update(products).set({ isActive: false, images: [] }).where(eq(products.id, id));
-            return true;
+            return { notFound: false as const, oldImages: oldProduct.images };
         });
+
+        if (txResult.notFound) {
+            return res.status(404).json({ error: 'Product not found' });
+        }
+
+        // Explicitly command Supabase Storage to cleanup after transaction commits
+        if (Array.isArray(txResult.oldImages) && txResult.oldImages.length > 0) {
+            const pathsToDelete = txResult.oldImages.map((url: string) => {
+                const urlObj = new URL(url);
+                const segments = urlObj.pathname.split('/products/');
+                return segments.length > 1 ? segments[1] : null;
+            }).filter(Boolean) as string[];
+
+            if (pathsToDelete.length > 0) {
+                await supabase.storage.from('products').remove(pathsToDelete);
+            }
+        }
 
         await bumpCatalogVersion();
         triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
@@ -305,6 +348,11 @@ export const deleteProduct = async (req: Request, res: Response) => {
 
 export const getAdminProducts = async (req: Request, res: Response) => {
     try {
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
         const page = parseInt(req.query.page as string) || 1;
         const limit = parseInt(req.query.limit as string) || 10;
         const search = req.query.search as string || '';
@@ -331,32 +379,36 @@ export const getAdminProducts = async (req: Request, res: Response) => {
 
         const orderFn = order === 'asc' ? asc : desc;
 
-        // Fetch products with LEFT JOIN on categories
-        const paginatedProducts = await db.select({
-            id: products.id,
-            name: products.name,
-            slug: products.slug,
-            price: products.price,
-            stockQuantity: products.stockQuantity,
-            images: products.images,
-            categoryId: products.categoryId,
-            categoryName: categories.name,
-            isActive: products.isActive,
-            createdAt: products.createdAt,
-        })
-        .from(products)
-        .leftJoin(categories, eq(products.categoryId, categories.id))
-        .where(whereClause)
-        .orderBy(orderFn(sortColumn))
-        .limit(limit)
-        .offset(offset);
-
-        // Fetch total count for pagination
-        const [totalCountResult] = await db.select({ count: sql<number>`cast(count(*) as integer)` })
+        const { paginatedProducts, total } = await withStaffTransaction(staffId, async (tx) => {
+            const rows = await tx.select({
+                id: products.id,
+                name: products.name,
+                slug: products.slug,
+                price: products.price,
+                stockQuantity: products.stockQuantity,
+                images: products.images,
+                categoryId: products.categoryId,
+                categoryName: categories.name,
+                isActive: products.isActive,
+                createdAt: products.createdAt,
+            })
             .from(products)
-            .where(whereClause);
-            
-        const total = totalCountResult?.count || 0;
+            .leftJoin(categories, eq(products.categoryId, categories.id))
+            .where(whereClause)
+            .orderBy(orderFn(sortColumn))
+            .limit(limit)
+            .offset(offset);
+
+            const [totalCountResult] = await tx.select({ count: sql<number>`cast(count(*) as integer)` })
+                .from(products)
+                .where(whereClause);
+
+            return {
+                paginatedProducts: rows,
+                total: totalCountResult?.count || 0,
+            };
+        });
+
         const totalPages = Math.ceil(total / limit);
 
         return res.json({ 
@@ -373,8 +425,15 @@ export const getAdminProducts = async (req: Request, res: Response) => {
 
 export const getAdminProductById = async (req: Request, res: Response) => {
     try {
-        const { id } = req.params;
-        const [product] = await db.select().from(products).where(eq(products.id, id));
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const id = String(req.params.id);
+        const [product] = await withStaffTransaction(staffId, async (tx) => {
+            return await tx.select().from(products).where(eq(products.id, id));
+        });
         
         if (!product) {
             return res.status(404).json({ error: 'Product not found' });

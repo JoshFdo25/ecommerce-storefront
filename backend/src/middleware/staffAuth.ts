@@ -11,6 +11,7 @@ import {
     setStaffAccessCookie,
     haveStaffClaimsDrifted,
     ACCESS_TOKEN_MAX_TTL,
+    ACTIVE_CACHE_TTL,
 } from '../lib/sessions';
 
 declare global {
@@ -71,20 +72,29 @@ export const requireStaffAuth = (allowedRoles: ('manager' | 'admin')[] = []) => 
                 return res.status(401).json({ error: 'Staff session has been revoked' });
             }
             
-            if (cachedStatus !== null) {
-                if (cachedStatus === '0') {
-                    return res.status(401).json({ error: 'Staff account not found or disabled' });
-                }
-                if (cachedRole === 'manager' || cachedRole === 'admin') {
-                    currentRole = cachedRole;
-                }
-                if (cachedPermissions !== null) {
-                    try {
-                        currentPermissions = JSON.parse(cachedPermissions);
-                    } catch {
-                        // fallback to decoded
+            if (cachedStatus === '0') {
+                return res.status(401).json({ error: 'Staff account not found or disabled' });
+            }
+
+            let parsedCachedPermissions: string[] | null = null;
+            if (cachedPermissions !== null) {
+                try {
+                    const parsed = JSON.parse(cachedPermissions);
+                    if (Array.isArray(parsed) && parsed.every((p) => typeof p === 'string')) {
+                        parsedCachedPermissions = parsed;
                     }
+                } catch {
+                    parsedCachedPermissions = null;
                 }
+            }
+
+            if (
+                cachedStatus === '1' &&
+                (cachedRole === 'manager' || cachedRole === 'admin') &&
+                parsedCachedPermissions !== null
+            ) {
+                currentRole = cachedRole;
+                currentPermissions = parsedCachedPermissions;
             } else {
                 const [staff] = await db
                     .select({ 
@@ -97,7 +107,7 @@ export const requireStaffAuth = (allowedRoles: ('manager' | 'admin')[] = []) => 
                     .limit(1);
 
                 if (!staff || !staff.isActive) {
-                    await redisClient.set(`staff_active:${staffId}`, '0', 'EX', 300);
+                    await redisClient.set(`staff_active:${staffId}`, '0', 'EX', ACTIVE_CACHE_TTL);
                     return res.status(401).json({ error: 'Staff account not found or disabled' });
                 }
 
@@ -105,9 +115,9 @@ export const requireStaffAuth = (allowedRoles: ('manager' | 'admin')[] = []) => 
                 currentPermissions = (staff.permissions as string[]) || [];
 
                 const pipeline = redisClient.pipeline();
-                pipeline.set(`staff_active:${staffId}`, '1', 'EX', 300);
-                pipeline.set(`staff_role:${staffId}`, currentRole, 'EX', 300);
-                pipeline.set(`staff_permissions:${staffId}`, JSON.stringify(currentPermissions), 'EX', 300);
+                pipeline.set(`staff_active:${staffId}`, '1', 'EX', ACTIVE_CACHE_TTL);
+                pipeline.set(`staff_role:${staffId}`, currentRole, 'EX', ACTIVE_CACHE_TTL);
+                pipeline.set(`staff_permissions:${staffId}`, JSON.stringify(currentPermissions), 'EX', ACTIVE_CACHE_TTL);
                 await pipeline.exec();
             }
 

@@ -4,23 +4,30 @@ import { db } from '../db';
 import { customers, staffUsers, orders, staffAuditLogs } from '../db/schema';
 import { eq, sql, desc, and } from 'drizzle-orm';
 import { redisClient } from '../lib/redis';
-import { sendEmail } from '../lib/email';
+import { sendEmail, EmailDeliveryError } from '../lib/email';
 import { revokeAllCustomerSessions, revokeAllStaffSessions } from '../lib/sessions';
 import { recordStaffAuditLog } from '../lib/audit';
 import { withStaffTransaction } from '../db/utils';
 
 export const getAnalytics = async (req: Request, res: Response) => {
     try {
-        const result = await db.execute(sql`
-            SELECT 
-                COUNT(id) as total_orders, 
-                SUM(total_amount) as total_revenue
-            FROM orders
-            WHERE status != 'cancelled'
-        `);
-        
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const result = await withStaffTransaction(staffId, async (tx) => {
+            return await tx.execute(sql`
+                SELECT 
+                    COUNT(id) as total_orders, 
+                    SUM(total_amount) as total_revenue
+                FROM orders
+                WHERE status != 'cancelled'
+            `);
+        });
+
         const analytics = result.rows[0];
-        
+
         return res.json({
             totalOrders: Number(analytics?.total_orders || 0),
             totalRevenue: Number(analytics?.total_revenue || 0)
@@ -33,15 +40,22 @@ export const getAnalytics = async (req: Request, res: Response) => {
 
 export const getOrders = async (req: Request, res: Response) => {
     try {
-        const allOrders = await db.query.orders.findMany({
-            with: {
-                customer: {
-                    columns: { email: true }
-                }
-            },
-            orderBy: [desc(orders.createdAt)]
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const allOrders = await withStaffTransaction(staffId, async (tx) => {
+            return await tx.query.orders.findMany({
+                with: {
+                    customer: {
+                        columns: { email: true }
+                    }
+                },
+                orderBy: [desc(orders.createdAt)]
+            });
         });
-        
+
         // Provide user object for backwards compatibility with admin frontend
         const formattedOrders = allOrders.map((order: any) => ({
             ...order,
@@ -57,17 +71,24 @@ export const getOrders = async (req: Request, res: Response) => {
 
 export const updateOrderStatus = async (req: Request, res: Response) => {
     try {
-        const { id } = req.params;
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const id = String(req.params.id);
         const { status } = req.body;
 
         if (!['pending', 'processing', 'shipped', 'delivered', 'cancelled'].includes(status)) {
             return res.status(400).json({ error: 'Invalid status' });
         }
 
-        const [updatedOrder] = await db.update(orders)
-            .set({ status })
-            .where(eq(orders.id, id))
-            .returning();
+        const [updatedOrder] = await withStaffTransaction(staffId, async (tx) => {
+            return await tx.update(orders)
+                .set({ status })
+                .where(eq(orders.id, id))
+                .returning();
+        });
 
         if (!updatedOrder) {
             return res.status(404).json({ error: 'Order not found' });
@@ -89,15 +110,22 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
 
 export const getCustomers = async (req: Request, res: Response) => {
     try {
-        const customerList = await db.query.customers.findMany({
-            where: eq(customers.isDeleted, false),
-            columns: {
-                passwordHash: false,
-            },
-            with: {
-                profile: true
-            },
-            orderBy: [desc(customers.createdAt)]
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const customerList = await withStaffTransaction(staffId, async (tx) => {
+            return await tx.query.customers.findMany({
+                where: eq(customers.isDeleted, false),
+                columns: {
+                    passwordHash: false,
+                },
+                with: {
+                    profile: true
+                },
+                orderBy: [desc(customers.createdAt)]
+            });
         });
         return res.json(customerList);
     } catch (error) {
@@ -108,12 +136,22 @@ export const getCustomers = async (req: Request, res: Response) => {
 
 export const deleteCustomer = async (req: Request, res: Response) => {
     try {
-        const { id } = req.params;
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
 
-        const [deletedCustomer] = await db.update(customers)
-            .set({ isDeleted: true, isActive: false })
-            .where(eq(customers.id, id))
-            .returning();
+        const id = String(req.params.id);
+
+        const [deletedCustomer] = await withStaffTransaction(staffId, async (tx) => {
+            return await tx.update(customers)
+                .set({ isDeleted: true, isActive: false, updatedAt: new Date() })
+                .where(eq(customers.id, id))
+                .returning({
+                    id: customers.id,
+                    email: customers.email,
+                });
+        });
 
         if (!deletedCustomer) {
             return res.status(404).json({ error: 'Customer not found' });
@@ -138,6 +176,11 @@ export const deleteCustomer = async (req: Request, res: Response) => {
 
 export const createInvite = async (req: Request, res: Response) => {
     try {
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
         const { role, permissions = [] } = req.body;
         const email = String(req.body.email).trim().toLowerCase();
 
@@ -145,12 +188,14 @@ export const createInvite = async (req: Request, res: Response) => {
             return res.status(400).json({ error: 'Role must be manager or admin' });
         }
 
-        // Check if staff user already exists
-        const existingStaff = await db
-            .select({ id: staffUsers.id })
-            .from(staffUsers)
-            .where(eq(staffUsers.email, email))
-            .limit(1);
+        // Check if staff user already exists (enforced via admin RLS)
+        const existingStaff = await withStaffTransaction(staffId, async (tx) => {
+            return await tx
+                .select({ id: staffUsers.id })
+                .from(staffUsers)
+                .where(eq(staffUsers.email, email))
+                .limit(1);
+        });
 
         if (existingStaff.length > 0) {
             return res.status(409).json({ error: 'A staff member with this email already exists' });
@@ -171,13 +216,18 @@ export const createInvite = async (req: Request, res: Response) => {
         const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
         const inviteLink = `${frontendUrl}/staff/invite/${token}`;
 
-        await sendEmail({
-            to: email,
-            subject: 'You have been invited to Acme Store Staff',
-            html: `<p>You have been invited to join Acme Store as a ${role}.</p>
-                   <p>Click <a href="${inviteLink}">here</a> to create your account and set your password.</p>
-                   <p>This link expires in 48 hours.</p>`
-        });
+        try {
+            await sendEmail({
+                to: email,
+                subject: 'You have been invited to Acme Store Staff',
+                html: `<p>You have been invited to join Acme Store as a ${role}.</p>
+                       <p>Click <a href="${inviteLink}">here</a> to create your account and set your password.</p>
+                       <p>This link expires in 48 hours.</p>`
+            });
+        } catch (emailErr) {
+            await redisClient.del(`invite_token:${hashedToken}`).catch(() => { });
+            throw emailErr;
+        }
 
         await recordStaffAuditLog(req, {
             action: 'staff.invite.created',
@@ -188,6 +238,11 @@ export const createInvite = async (req: Request, res: Response) => {
 
         return res.status(200).json({ message: 'Invite sent successfully' });
     } catch (error) {
+        if (error instanceof EmailDeliveryError) {
+            return res.status(503).json({
+                error: 'Unable to send staff invitation email right now. Please try again shortly.'
+            });
+        }
         console.error('Create Invite Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
@@ -195,20 +250,28 @@ export const createInvite = async (req: Request, res: Response) => {
 
 export const getMembers = async (req: Request, res: Response) => {
     try {
-        const members = await db
-            .select({
-                id: staffUsers.id,
-                email: staffUsers.email,
-                role: staffUsers.role,
-                permissions: staffUsers.permissions,
-                firstName: staffUsers.firstName,
-                lastName: staffUsers.lastName,
-                avatarUrl: staffUsers.avatarUrl,
-                isActive: staffUsers.isActive,
-                createdAt: staffUsers.createdAt
-            })
-            .from(staffUsers)
-            .orderBy(desc(staffUsers.createdAt));
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const members = await withStaffTransaction(staffId, async (tx) => {
+            return await tx
+                .select({
+                    id: staffUsers.id,
+                    email: staffUsers.email,
+                    role: staffUsers.role,
+                    permissions: staffUsers.permissions,
+                    firstName: staffUsers.firstName,
+                    lastName: staffUsers.lastName,
+                    avatarUrl: staffUsers.avatarUrl,
+                    isActive: staffUsers.isActive,
+                    totpEnabled: staffUsers.totpEnabled,
+                    createdAt: staffUsers.createdAt
+                })
+                .from(staffUsers)
+                .orderBy(desc(staffUsers.createdAt));
+        });
 
         return res.json(members);
     } catch (error) {
@@ -219,64 +282,84 @@ export const getMembers = async (req: Request, res: Response) => {
 
 export const updateMember = async (req: Request, res: Response) => {
     try {
-        const { id } = req.params;
-        const currentAdminId = req.staff?.id || req.user?.id;
+        const id = String(req.params.id);
+        const currentAdminId = req.staff?.id;
+        if (!currentAdminId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
         const { role, permissions, isActive } = req.body;
 
-        const [targetMember] = await db
-            .select()
-            .from(staffUsers)
-            .where(eq(staffUsers.id, id))
-            .limit(1);
-
-        if (!targetMember) {
-            return res.status(404).json({ error: 'Staff member not found' });
-        }
-
-        // Safeguard 1: Prevent admin from deactivating or demoting themselves
-        if (targetMember.id === currentAdminId) {
-            if (isActive === false) {
-                return res.status(400).json({ error: 'You cannot deactivate your own admin account' });
-            }
-            if (role && role !== 'admin') {
-                return res.status(400).json({ error: 'You cannot demote your own admin account' });
-            }
-        }
-
-        // Safeguard 2: Ensure at least one active admin remains in the system
-        if (targetMember.role === 'admin' && (role === 'manager' || isActive === false)) {
-            const activeAdmins = await db
-                .select({ id: staffUsers.id })
+        const txResult = await withStaffTransaction(currentAdminId, async (tx) => {
+            const [targetMember] = await tx
+                .select({
+                    id: staffUsers.id,
+                    email: staffUsers.email,
+                    role: staffUsers.role,
+                    permissions: staffUsers.permissions,
+                    isActive: staffUsers.isActive,
+                })
                 .from(staffUsers)
-                .where(and(eq(staffUsers.role, 'admin'), eq(staffUsers.isActive, true)));
+                .where(eq(staffUsers.id, id))
+                .limit(1);
 
-            if (activeAdmins.length <= 1) {
-                return res.status(400).json({ error: 'Cannot modify the sole remaining active admin account' });
+            if (!targetMember) {
+                return { status: 404 as const, error: 'Staff member not found' };
             }
+
+            // Safeguard 1: Prevent admin from deactivating or demoting themselves
+            if (targetMember.id === currentAdminId) {
+                if (isActive === false) {
+                    return { status: 400 as const, error: 'You cannot deactivate your own admin account' };
+                }
+                if (role && role !== 'admin') {
+                    return { status: 400 as const, error: 'You cannot demote your own admin account' };
+                }
+            }
+
+            // Safeguard 2: Ensure at least one active admin remains in the system
+            if (targetMember.role === 'admin' && (role === 'manager' || isActive === false)) {
+                const activeAdmins = await tx
+                    .select({ id: staffUsers.id })
+                    .from(staffUsers)
+                    .where(and(eq(staffUsers.role, 'admin'), eq(staffUsers.isActive, true)));
+
+                if (activeAdmins.length <= 1) {
+                    return { status: 400 as const, error: 'Cannot modify the sole remaining active admin account' };
+                }
+            }
+
+            const updateData: Record<string, unknown> = { updatedAt: new Date() };
+            if (role !== undefined) updateData.role = role;
+            if (isActive !== undefined) updateData.isActive = isActive;
+            if (permissions !== undefined) {
+                updateData.permissions = (role || targetMember.role) === 'admin' ? [] : permissions;
+            }
+
+            const [updatedMember] = await tx
+                .update(staffUsers)
+                .set(updateData)
+                .where(eq(staffUsers.id, id))
+                .returning({
+                    id: staffUsers.id,
+                    email: staffUsers.email,
+                    role: staffUsers.role,
+                    permissions: staffUsers.permissions,
+                    firstName: staffUsers.firstName,
+                    lastName: staffUsers.lastName,
+                    avatarUrl: staffUsers.avatarUrl,
+                    isActive: staffUsers.isActive,
+                    totpEnabled: staffUsers.totpEnabled,
+                    createdAt: staffUsers.createdAt
+                });
+
+            return { status: 200 as const, targetMember, updatedMember };
+        });
+
+        if (txResult.status !== 200) {
+            return res.status(txResult.status).json({ error: txResult.error });
         }
 
-        const updateData: any = {};
-        if (role !== undefined) updateData.role = role;
-        if (isActive !== undefined) updateData.isActive = isActive;
-        if (permissions !== undefined) {
-            updateData.permissions = (role || targetMember.role) === 'admin' ? [] : permissions;
-        }
-
-        const [updatedMember] = await db
-            .update(staffUsers)
-            .set(updateData)
-            .where(eq(staffUsers.id, id))
-            .returning({
-                id: staffUsers.id,
-                email: staffUsers.email,
-                role: staffUsers.role,
-                permissions: staffUsers.permissions,
-                firstName: staffUsers.firstName,
-                lastName: staffUsers.lastName,
-                avatarUrl: staffUsers.avatarUrl,
-                isActive: staffUsers.isActive,
-                createdAt: staffUsers.createdAt
-            });
+        const { targetMember, updatedMember } = txResult;
 
         // Synchronize Redis Cache immediately using the persisted updatedMember state
         if (!updatedMember.isActive) {
@@ -316,44 +399,60 @@ export const updateMember = async (req: Request, res: Response) => {
 
 export const deleteMember = async (req: Request, res: Response) => {
     try {
-        const { id } = req.params;
-        const currentAdminId = req.staff?.id || req.user?.id;
+        const id = String(req.params.id);
+        const currentAdminId = req.staff?.id;
+        if (!currentAdminId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
 
         if (id === currentAdminId) {
             return res.status(400).json({ error: 'You cannot deactivate your own admin account' });
         }
 
-        const [targetMember] = await db
-            .select()
-            .from(staffUsers)
-            .where(eq(staffUsers.id, id))
-            .limit(1);
-
-        if (!targetMember) {
-            return res.status(404).json({ error: 'Staff member not found' });
-        }
-
-        if (targetMember.role === 'admin') {
-            const activeAdmins = await db
-                .select({ id: staffUsers.id })
+        const txResult = await withStaffTransaction(currentAdminId, async (tx) => {
+            const [targetMember] = await tx
+                .select({
+                    id: staffUsers.id,
+                    role: staffUsers.role,
+                })
                 .from(staffUsers)
-                .where(and(eq(staffUsers.role, 'admin'), eq(staffUsers.isActive, true)));
+                .where(eq(staffUsers.id, id))
+                .limit(1);
 
-            if (activeAdmins.length <= 1) {
-                return res.status(400).json({ error: 'Cannot deactivate the sole remaining active admin account' });
+            if (!targetMember) {
+                return { status: 404 as const, error: 'Staff member not found' };
             }
+
+            if (targetMember.role === 'admin') {
+                const activeAdmins = await tx
+                    .select({ id: staffUsers.id })
+                    .from(staffUsers)
+                    .where(and(eq(staffUsers.role, 'admin'), eq(staffUsers.isActive, true)));
+
+                if (activeAdmins.length <= 1) {
+                    return { status: 400 as const, error: 'Cannot deactivate the sole remaining active admin account' };
+                }
+            }
+
+            const [deactivatedMember] = await tx
+                .update(staffUsers)
+                .set({ isActive: false, updatedAt: new Date() })
+                .where(eq(staffUsers.id, id))
+                .returning({
+                    id: staffUsers.id,
+                    email: staffUsers.email,
+                    role: staffUsers.role,
+                    isActive: staffUsers.isActive
+                });
+
+            return { status: 200 as const, deactivatedMember };
+        });
+
+        if (txResult.status !== 200) {
+            return res.status(txResult.status).json({ error: txResult.error });
         }
 
-        const [deactivatedMember] = await db
-            .update(staffUsers)
-            .set({ isActive: false })
-            .where(eq(staffUsers.id, id))
-            .returning({
-                id: staffUsers.id,
-                email: staffUsers.email,
-                role: staffUsers.role,
-                isActive: staffUsers.isActive
-            });
+        const { deactivatedMember } = txResult;
 
         await revokeAllStaffSessions(id, true);
 
@@ -367,6 +466,70 @@ export const deleteMember = async (req: Request, res: Response) => {
         return res.json({ message: 'Staff member deactivated successfully', member: deactivatedMember });
     } catch (error) {
         console.error('Delete Member Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+export const resetMemberMfa = async (req: Request, res: Response) => {
+    try {
+        const id = String(req.params.id);
+        const currentAdminId = req.staff?.id;
+        if (!currentAdminId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        // Prevent admins from bypassing their own password + TOTP verification check on /staff/security
+        if (id === currentAdminId) {
+            return res.status(400).json({
+                error: 'Use Security & 2FA settings to disable your own two-factor authentication',
+            });
+        }
+
+        const [targetMember] = await withStaffTransaction(currentAdminId, async (tx) => {
+            return await tx
+                .select({
+                    id: staffUsers.id,
+                    email: staffUsers.email,
+                    role: staffUsers.role,
+                    totpEnabled: staffUsers.totpEnabled,
+                })
+                .from(staffUsers)
+                .where(eq(staffUsers.id, id))
+                .limit(1);
+        });
+
+        if (!targetMember) {
+            return res.status(404).json({ error: 'Staff member not found' });
+        }
+        if (!targetMember.totpEnabled) {
+            return res.status(400).json({ error: 'Two-factor authentication is not enabled for this staff member' });
+        }
+
+        // Credential columns (totp_secret_encrypted, totp_recovery_codes) are intentionally unwritable by storefront_rls
+        await db
+            .update(staffUsers)
+            .set({
+                totpEnabled: false,
+                totpSecretEncrypted: null,
+                totpRecoveryCodes: [],
+                totpEnabledAt: null,
+                updatedAt: new Date(),
+            })
+            .where(eq(staffUsers.id, targetMember.id));
+
+        await redisClient.del(`staff_mfa_pending:${targetMember.id}`).catch(() => {});
+        await revokeAllStaffSessions(targetMember.id, false);
+
+        await recordStaffAuditLog(req, {
+            action: 'staff.mfa.reset_by_admin',
+            targetType: 'staff',
+            targetId: targetMember.id,
+            metadata: { targetEmail: targetMember.email, targetRole: targetMember.role },
+        });
+
+        return res.json({ message: 'Two-factor authentication reset successfully' });
+    } catch (error) {
+        console.error('Reset Member MFA Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
 };

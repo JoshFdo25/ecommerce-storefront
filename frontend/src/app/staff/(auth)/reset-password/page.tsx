@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, Suspense } from 'react';
+import { useState, useEffect, Suspense } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Eye, EyeOff, ShieldCheck, ArrowLeft } from 'lucide-react';
@@ -13,12 +13,25 @@ import { Button } from '@/components/ui/button';
 import { FloatingInput } from '@/components/ui/floating-input';
 import { ResetPasswordSchema, ResetPasswordFormData } from '@/lib/validations';
 import { apiClient } from '@/lib/api';
+import { useStaffAuthStore } from '@/store/staffAuth';
 
 function StaffResetPasswordForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const token = searchParams.get('token');
-  const email = searchParams.get('email');
+  const [token, setToken] = useState<string | null>(() => searchParams.get('token'));
+  const [email, setEmail] = useState<string | null>(() => searchParams.get('email'));
+
+  useEffect(() => {
+    const paramToken = searchParams.get('token');
+    const paramEmail = searchParams.get('email');
+    if (paramToken) setToken(paramToken);
+    if (paramEmail) setEmail(paramEmail);
+
+    // Strip reset token and email from the URL bar & history immediately after capturing into memory
+    if (typeof window !== 'undefined' && window.location.search) {
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  }, [searchParams]);
 
   const [isLoading, setIsLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -73,9 +86,11 @@ function StaffResetPasswordForm() {
       };
 
       await apiClient.post('/admin/auth/reset-password', payload);
-      
+
+      // Clear any stale staff session in this browser so /staff/login doesn't bounce back to /staff
+      useStaffAuthStore.getState().setStaff(null);
       toast.success('Staff password has been reset successfully!');
-      router.push('/staff/login');
+      router.replace('/staff/login');
     } catch (error: any) {
       toast.error(error.response?.data?.error || 'Failed to reset staff password');
     } finally {

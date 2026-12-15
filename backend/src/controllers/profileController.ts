@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
-import { db } from '../db';
 import { customers, customerProfiles, orders, orderItems, products } from '../db/schema';
-import { eq, desc } from 'drizzle-orm';
+import { eq, desc, inArray } from 'drizzle-orm';
+import { withCustomerTransaction } from '../db/utils';
 import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
 
@@ -58,9 +58,11 @@ export const uploadAvatar = async (req: Request, res: Response): Promise<void> =
 
     const cacheBustedUrl = `${publicUrl}?t=${new Date().getTime()}`;
 
-    await db.update(customerProfiles)
-      .set({ avatarUrl: cacheBustedUrl, updatedAt: new Date() })
-      .where(eq(customerProfiles.customerId, customerId));
+    await withCustomerTransaction(customerId, async (tx) => {
+      await tx.update(customerProfiles)
+        .set({ avatarUrl: cacheBustedUrl, updatedAt: new Date() })
+        .where(eq(customerProfiles.customerId, customerId));
+    });
 
     res.status(200).json({
       message: 'Avatar updated successfully',
@@ -81,18 +83,20 @@ export const getProfile = async (req: Request, res: Response): Promise<void> => 
       return;
     }
 
-    const profile = await db.select({
-      firstName: customerProfiles.firstName,
-      lastName: customerProfiles.lastName,
-      phone: customerProfiles.phone,
-      avatarUrl: customerProfiles.avatarUrl,
-      shippingAddress: customerProfiles.shippingAddress,
-      email: customers.email
-    })
-    .from(customerProfiles)
-    .innerJoin(customers, eq(customerProfiles.customerId, customers.id))
-    .where(eq(customerProfiles.customerId, customerId))
-    .limit(1);
+    const profile = await withCustomerTransaction(customerId, async (tx) => {
+      return await tx.select({
+        firstName: customerProfiles.firstName,
+        lastName: customerProfiles.lastName,
+        phone: customerProfiles.phone,
+        avatarUrl: customerProfiles.avatarUrl,
+        shippingAddress: customerProfiles.shippingAddress,
+        email: customers.email
+      })
+      .from(customerProfiles)
+      .innerJoin(customers, eq(customerProfiles.customerId, customers.id))
+      .where(eq(customerProfiles.customerId, customerId))
+      .limit(1);
+    });
 
     if (profile.length === 0) {
       res.status(404).json({ error: 'Profile not found' });
@@ -124,9 +128,11 @@ export const updateProfile = async (req: Request, res: Response): Promise<void> 
     if (phone !== undefined) updateData.phone = phone;
     if (shippingAddress !== undefined) updateData.shippingAddress = shippingAddress;
 
-    await db.update(customerProfiles)
-      .set(updateData)
-      .where(eq(customerProfiles.customerId, customerId));
+    await withCustomerTransaction(customerId, async (tx) => {
+      await tx.update(customerProfiles)
+        .set(updateData)
+        .where(eq(customerProfiles.customerId, customerId));
+    });
 
     res.json({ success: true, message: 'Profile updated successfully' });
   } catch (error) {
@@ -143,16 +149,20 @@ export const getOrders = async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    // Fetch orders for this customer
-    const customerOrders = await db.select()
-      .from(orders)
-      .where(eq(orders.customerId, customerId))
-      .orderBy(desc(orders.createdAt));
+    const enrichedOrders = await withCustomerTransaction(customerId, async (tx) => {
+      const customerOrders = await tx.select()
+        .from(orders)
+        .where(eq(orders.customerId, customerId))
+        .orderBy(desc(orders.createdAt));
 
-    // For each order, fetch items with product images
-    const enrichedOrders = await Promise.all(customerOrders.map(async (order) => {
-      const items = await db.select({
+      if (customerOrders.length === 0) {
+        return [];
+      }
+
+      const orderIds = customerOrders.map((o: any) => o.id);
+      const allItems = await tx.select({
         id: orderItems.id,
+        orderId: orderItems.orderId,
         productId: orderItems.productId,
         productNameAtPurchase: orderItems.productNameAtPurchase,
         quantity: orderItems.quantity,
@@ -161,9 +171,21 @@ export const getOrders = async (req: Request, res: Response): Promise<void> => {
       })
         .from(orderItems)
         .leftJoin(products, eq(orderItems.productId, products.id))
-        .where(eq(orderItems.orderId, order.id));
-      return { ...order, items };
-    }));
+        .where(inArray(orderItems.orderId, orderIds));
+
+      const itemsByOrderId = new Map<string, any[]>();
+      for (const item of allItems) {
+        const { orderId, ...itemWithoutOrderId } = item;
+        const list = itemsByOrderId.get(orderId) || [];
+        list.push(itemWithoutOrderId);
+        itemsByOrderId.set(orderId, list);
+      }
+
+      return customerOrders.map((order: any) => ({
+        ...order,
+        items: itemsByOrderId.get(order.id) || [],
+      }));
+    });
 
     res.json(enrichedOrders);
   } catch (error) {

@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { db } from '../db';
 import { products, categories } from '../db/schema';
 import { eq, and, asc, sql, aliasedTable } from 'drizzle-orm';
+import { withStaffTransaction } from '../db/utils';
 import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
 
@@ -121,7 +122,13 @@ export const getCategories = async (req: Request, res: Response) => {
 
 export const uploadCategoryImage = async (req: Request, res: Response): Promise<void> => {
     try {
-        const { id: categoryId } = req.params;
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            res.status(401).json({ error: 'Staff authentication required' });
+            return;
+        }
+
+        const categoryId = String(req.params.id);
         const file = req.file as Express.Multer.File;
 
         if (!file) {
@@ -129,10 +136,12 @@ export const uploadCategoryImage = async (req: Request, res: Response): Promise<
             return;
         }
 
-        // 0. Cleanup old image to prevent storage bloat
-        const existingCategory = await db.query.categories.findFirst({
-            where: eq(categories.id, categoryId),
-            columns: { imageUrl: true }
+        // 0. Cleanup old image to prevent storage bloat (read under staff RLS)
+        const existingCategory = await withStaffTransaction(staffId, async (tx) => {
+            return await tx.query.categories.findFirst({
+                where: eq(categories.id, categoryId),
+                columns: { imageUrl: true }
+            });
         });
 
         if (existingCategory?.imageUrl) {
@@ -184,10 +193,12 @@ export const uploadCategoryImage = async (req: Request, res: Response): Promise<
             .from('categories')
             .getPublicUrl(fileName);
 
-        // Update Database
-        await db.update(categories)
-            .set({ imageUrl: publicUrl })
-            .where(eq(categories.id, categoryId));
+        // Update Database under staff RLS
+        await withStaffTransaction(staffId, async (tx) => {
+            await tx.update(categories)
+                .set({ imageUrl: publicUrl })
+                .where(eq(categories.id, categoryId));
+        });
 
         res.status(200).json({
             message: 'Category image uploaded successfully',

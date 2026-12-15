@@ -3,20 +3,51 @@ import { Request, Response, NextFunction } from 'express';
 const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 // Official Cloudflare Always-Pass testing secret (fallback only when NODE_ENV !== 'production')
 const CLOUDFLARE_DEV_TEST_SECRET = '1x0000000000000000000000000000000AA';
+const PLACEHOLDER_TURNSTILE_SECRETS = new Set([
+    'your_cloudflare_turnstile_secret_key',
+    'your_turnstile_secret_key',
+]);
+// Official Cloudflare dummy test keys (1x... always-pass, 2x... always-fail, 3x... already-spent)
+const CLOUDFLARE_TEST_SECRET_REGEX = /^[123]x0{30}/i;
+
+function getValidatedProductionTurnstileSecret(): string {
+    const secretKey = process.env.TURNSTILE_SECRET_KEY?.trim() || '';
+    if (!secretKey || PLACEHOLDER_TURNSTILE_SECRETS.has(secretKey)) {
+        throw new Error('FATAL: TURNSTILE_SECRET_KEY must be set to a real Cloudflare Turnstile secret key in production');
+    }
+    if (CLOUDFLARE_TEST_SECRET_REGEX.test(secretKey)) {
+        throw new Error('FATAL: TURNSTILE_SECRET_KEY cannot use a Cloudflare dummy test secret (1x/2x/3x...) in production');
+    }
+    return secretKey;
+}
+
+/**
+ * Startup validation guard ensuring a real Cloudflare Turnstile secret key is configured
+ * in production before accepting auth traffic (prevents shipping Cloudflare's always-pass test key).
+ */
+export function assertTurnstileConfig(): void {
+    if (process.env.NODE_ENV === 'production') {
+        getValidatedProductionTurnstileSecret();
+    }
+}
 
 export const verifyTurnstile = async (req: Request, res: Response, next: NextFunction) => {
     try {
         const cfToken = req.body?.cfToken;
         const isProduction = process.env.NODE_ENV === 'production';
-        const secretKey =
-            process.env.TURNSTILE_SECRET_KEY ||
-            (!isProduction ? CLOUDFLARE_DEV_TEST_SECRET : '');
 
-        if (!secretKey) {
-            console.error('[Turnstile] TURNSTILE_SECRET_KEY is not configured in production.');
-            return res.status(503).json({
-                error: 'Security verification service is unavailable. Please contact support.',
-            });
+        let secretKey = '';
+        if (isProduction) {
+            try {
+                secretKey = getValidatedProductionTurnstileSecret();
+            } catch (configErr: any) {
+                console.error('[Turnstile]', configErr?.message || configErr);
+                return res.status(503).json({
+                    error: 'Security verification service is unavailable. Please contact support.',
+                });
+            }
+        } else {
+            secretKey = process.env.TURNSTILE_SECRET_KEY?.trim() || CLOUDFLARE_DEV_TEST_SECRET;
         }
 
         if (typeof cfToken !== 'string' || cfToken.trim().length === 0) {

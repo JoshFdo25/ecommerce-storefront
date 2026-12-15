@@ -4,21 +4,37 @@ import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 import { db } from '../db';
 import { staffUsers } from '../db/schema';
-import { eq } from 'drizzle-orm';
+import { eq, and, sql } from 'drizzle-orm';
+import { withStaffTransaction } from '../db/utils';
 import { redisClient } from '../lib/redis';
-import { sendEmail } from '../lib/email';
-import { timingSafeEqualStrings, DUMMY_BCRYPT_HASH } from '../lib/crypto';
+import { sendEmail, EmailDeliveryError } from '../lib/email';
+import {
+    DUMMY_BCRYPT_HASH,
+    enforceMinimumResponseTime,
+    encryptGracePayload,
+    decryptGracePayload,
+} from '../lib/crypto';
 import { recordStaffAuditLog } from '../lib/audit';
+import {
+    generateTotpSecret,
+    buildOtpAuthUri,
+    generateQrCodeDataUrl,
+    encryptStaffTotpSecret,
+    decryptStaffTotpSecret,
+    verifyTotpCodeWithReplayGuard,
+    generateRecoveryCodes,
+    findMatchingRecoveryCodeIndex,
+} from '../lib/totp';
 import {
     registerStaffSession,
     rotateStaffSession,
     revokeStaffRefreshToken,
     revokeAllStaffSessions,
+    revokeOtherStaffSessions,
     blacklistStaffAccessToken,
     detectAndHandleStaffRefreshReuse,
     isTokenIssuedBeforeRevocation,
     signStaffAccessToken,
-    verifyStaffAccessToken,
     setStaffCookies,
     clearStaffCookies,
     clearCustomerCookies,
@@ -27,6 +43,10 @@ import {
     shouldIncludeTokensInBody,
     revokeCustomerRefreshToken,
     blacklistCustomerAccessToken,
+    acquireRefreshRotationLock,
+    releaseRefreshRotationLock,
+    waitForConcurrentRefreshRotation,
+    consumeMatchingResetToken,
     ACCESS_TOKEN_MAX_TTL,
     ACTIVE_CACHE_TTL,
 } from '../lib/sessions';
@@ -92,6 +112,29 @@ export const staffLogin = async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'Invalid credentials' });
         }
 
+        // If TOTP 2FA is enabled on this staff account, issue a short-lived challenge token
+        // instead of creating a session until the second factor is verified.
+        if (staff.totpEnabled && staff.totpSecretEncrypted) {
+            const mfaToken = crypto.randomBytes(32).toString('hex');
+            const mfaTokenHash = crypto.createHash('sha256').update(mfaToken).digest('hex');
+
+            const pipeline = redisClient.pipeline();
+            pipeline.set(
+                `staff_mfa_challenge:${mfaTokenHash}`,
+                JSON.stringify({ staffId: staff.id, email: staff.email }),
+                'EX',
+                300 // 5 minutes
+            );
+            pipeline.del(`staff_mfa_attempts:${mfaTokenHash}`);
+            await pipeline.exec();
+
+            return res.json({
+                mfaRequired: true,
+                mfaToken,
+                email: staff.email,
+            });
+        }
+
         const { accessToken, refreshToken } = generateStaffTokens(staff);
         const hashedToken = crypto.createHash('sha256').update(refreshToken).digest('hex');
 
@@ -121,7 +164,8 @@ export const staffLogin = async (req: Request, res: Response) => {
             permissions: (staff.permissions as string[]) || [],
             firstName: staff.firstName,
             lastName: staff.lastName,
-            avatarUrl: staff.avatarUrl
+            avatarUrl: staff.avatarUrl,
+            totpEnabled: staff.totpEnabled,
         };
 
         return res.json(
@@ -135,6 +179,453 @@ export const staffLogin = async (req: Request, res: Response) => {
     }
 };
 
+export const staffVerifyMfaLogin = async (req: Request, res: Response) => {
+    try {
+        const { mfaToken, code } = req.body;
+        const mfaTokenHash = crypto.createHash('sha256').update(mfaToken).digest('hex');
+        const challengeKey = `staff_mfa_challenge:${mfaTokenHash}`;
+        const attemptsKey = `staff_mfa_attempts:${mfaTokenHash}`;
+
+        const challengeRaw = await redisClient.get(challengeKey);
+        if (!challengeRaw) {
+            return res.status(401).json({ error: 'MFA session expired. Please sign in again.' });
+        }
+
+        const MAX_MFA_ATTEMPTS = 5;
+        const attempts = await redisClient.incr(attemptsKey);
+        if (attempts === 1) {
+            await redisClient.expire(attemptsKey, 300);
+        }
+        if (attempts > MAX_MFA_ATTEMPTS) {
+            await redisClient.del(challengeKey, attemptsKey);
+            return res.status(429).json({ error: 'Too many invalid verification attempts. Please sign in again.' });
+        }
+
+        const challenge = JSON.parse(challengeRaw) as { staffId: string; email: string };
+        const [staff] = await db
+            .select()
+            .from(staffUsers)
+            .where(and(eq(staffUsers.id, challenge.staffId), eq(staffUsers.isActive, true)))
+            .limit(1);
+
+        if (!staff || !staff.totpEnabled || !staff.totpSecretEncrypted) {
+            await redisClient.del(challengeKey, attemptsKey);
+            return res.status(401).json({ error: 'Invalid MFA challenge' });
+        }
+
+        const secretBase32 = decryptStaffTotpSecret(staff.totpSecretEncrypted, staff.id);
+        if (!secretBase32) {
+            return res.status(500).json({ error: 'Failed to validate MFA configuration' });
+        }
+
+        let mfaMethod: 'totp' | 'recovery_code' | null = null;
+
+        const isValidTotp = await verifyTotpCodeWithReplayGuard(staff.id, secretBase32, code);
+        if (isValidTotp) {
+            mfaMethod = 'totp';
+        } else {
+            // Atomically lock the staff row via FOR UPDATE before checking & removing a single-use
+            // recovery code so concurrent MFA login challenges cannot consume the same code twice.
+            const recoveryConsumed = await db.transaction(async (tx) => {
+                const locked = await tx.execute(sql`
+                    SELECT totp_recovery_codes
+                    FROM public.staff_users
+                    WHERE id = ${staff.id} AND is_active = true AND totp_enabled = true
+                    FOR UPDATE
+                `);
+                const rawCodes = locked.rows[0]?.totp_recovery_codes;
+                const lockedRecoveryHashes = Array.isArray(rawCodes) ? (rawCodes as string[]) : [];
+                const matchedIdx = findMatchingRecoveryCodeIndex(staff.id, code, lockedRecoveryHashes);
+                if (matchedIdx === -1) {
+                    return false;
+                }
+                const remainingCodes = lockedRecoveryHashes.filter((_, idx) => idx !== matchedIdx);
+                await tx
+                    .update(staffUsers)
+                    .set({ totpRecoveryCodes: remainingCodes, updatedAt: new Date() })
+                    .where(eq(staffUsers.id, staff.id));
+                return true;
+            });
+            if (recoveryConsumed) {
+                mfaMethod = 'recovery_code';
+            }
+        }
+
+        if (!mfaMethod) {
+            await recordStaffAuditLog(req, {
+                actorStaffId: staff.id,
+                actorEmail: staff.email,
+                action: 'staff.login.failed',
+                targetType: 'staff',
+                targetId: staff.id,
+                metadata: { reason: 'invalid_mfa_code' },
+            });
+            if (attempts >= MAX_MFA_ATTEMPTS) {
+                await redisClient.del(challengeKey, attemptsKey);
+                return res.status(429).json({ error: 'Too many invalid verification attempts. Please sign in again.' });
+            }
+            return res.status(401).json({ error: 'Invalid authenticator or recovery code' });
+        }
+
+        // Atomically consume the single-use MFA challenge before issuing cookies
+        const consumed = await redisClient.getdel(challengeKey);
+        await redisClient.del(attemptsKey);
+        if (!consumed) {
+            return res.status(401).json({ error: 'MFA session expired. Please sign in again.' });
+        }
+
+        const { accessToken, refreshToken } = generateStaffTokens(staff);
+        const hashedToken = crypto.createHash('sha256').update(refreshToken).digest('hex');
+
+        await registerStaffSession(
+            staff.id,
+            hashedToken,
+            staff.role,
+            (staff.permissions as string[]) || []
+        );
+
+        await recordStaffAuditLog(req, {
+            actorStaffId: staff.id,
+            actorEmail: staff.email,
+            action: 'staff.login.success',
+            targetType: 'staff',
+            targetId: staff.id,
+            metadata: { role: staff.role, mfaMethod },
+        });
+
+        await clearOpposingCustomerSession(req, res);
+        setStaffCookies(res, accessToken, refreshToken);
+
+        const staffPayload = {
+            id: staff.id,
+            email: staff.email,
+            role: staff.role,
+            permissions: (staff.permissions as string[]) || [],
+            firstName: staff.firstName,
+            lastName: staff.lastName,
+            avatarUrl: staff.avatarUrl,
+            totpEnabled: staff.totpEnabled,
+        };
+
+        return res.json(
+            shouldIncludeTokensInBody(req)
+                ? { accessToken, refreshToken, staff: staffPayload }
+                : { staff: staffPayload }
+        );
+    } catch (error) {
+        console.error('Staff MFA Login Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+export const getStaffMfaStatus = async (req: Request, res: Response) => {
+    try {
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const [staff] = await db
+            .select({
+                totpEnabled: staffUsers.totpEnabled,
+                totpEnabledAt: staffUsers.totpEnabledAt,
+                totpRecoveryCodes: staffUsers.totpRecoveryCodes,
+            })
+            .from(staffUsers)
+            .where(and(eq(staffUsers.id, staffId), eq(staffUsers.isActive, true)))
+            .limit(1);
+
+        if (!staff) {
+            return res.status(404).json({ error: 'Staff member not found' });
+        }
+
+        const recoveryCodesCount = Array.isArray(staff.totpRecoveryCodes)
+            ? staff.totpRecoveryCodes.length
+            : 0;
+
+        return res.json({
+            totpEnabled: staff.totpEnabled,
+            totpEnabledAt: staff.totpEnabledAt,
+            remainingRecoveryCodes: recoveryCodesCount,
+        });
+    } catch (error) {
+        console.error('Get Staff MFA Status Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+export const setupStaffMfa = async (req: Request, res: Response) => {
+    try {
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const [staff] = await db
+            .select({
+                id: staffUsers.id,
+                email: staffUsers.email,
+                totpEnabled: staffUsers.totpEnabled,
+            })
+            .from(staffUsers)
+            .where(and(eq(staffUsers.id, staffId), eq(staffUsers.isActive, true)))
+            .limit(1);
+
+        if (!staff) {
+            return res.status(404).json({ error: 'Staff member not found' });
+        }
+        if (staff.totpEnabled) {
+            return res.status(400).json({ error: 'Two-factor authentication is already enabled on this account' });
+        }
+
+        const secret = generateTotpSecret();
+        const encryptedPending = encryptStaffTotpSecret(secret, staff.id);
+        await redisClient.set(`staff_mfa_pending:${staff.id}`, encryptedPending, 'EX', 600); // 10 mins
+
+        const otpauthUrl = buildOtpAuthUri(staff.email, secret);
+        const qrCodeDataUrl = await generateQrCodeDataUrl(otpauthUrl);
+
+        return res.json({
+            secret,
+            otpauthUrl,
+            qrCodeDataUrl,
+        });
+    } catch (error) {
+        console.error('Setup Staff MFA Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+export const enableStaffMfa = async (req: Request, res: Response) => {
+    try {
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const { currentPassword, code } = req.body;
+        const [staff] = await db
+            .select()
+            .from(staffUsers)
+            .where(and(eq(staffUsers.id, staffId), eq(staffUsers.isActive, true)))
+            .limit(1);
+
+        if (!staff) {
+            return res.status(404).json({ error: 'Staff member not found' });
+        }
+        if (staff.totpEnabled) {
+            return res.status(400).json({ error: 'Two-factor authentication is already enabled' });
+        }
+
+        const passwordMatches = await bcrypt.compare(currentPassword, staff.passwordHash);
+        if (!passwordMatches) {
+            return res.status(400).json({ error: 'Incorrect current password' });
+        }
+
+        const pendingKey = `staff_mfa_pending:${staff.id}`;
+        const encryptedPending = await redisClient.get(pendingKey);
+        if (!encryptedPending) {
+            return res.status(400).json({ error: 'MFA setup expired. Please start setup again.' });
+        }
+
+        const secretBase32 = decryptStaffTotpSecret(encryptedPending, staff.id);
+        if (!secretBase32) {
+            await redisClient.del(pendingKey);
+            return res.status(400).json({ error: 'Invalid pending MFA setup. Please start setup again.' });
+        }
+
+        const isValidCode = await verifyTotpCodeWithReplayGuard(staff.id, secretBase32, code);
+        if (!isValidCode) {
+            return res.status(400).json({ error: 'Invalid 6-digit authenticator code. Please try again.' });
+        }
+
+        const { plainCodes, hashedCodes } = generateRecoveryCodes(staff.id, 8);
+        const encryptedSecret = encryptStaffTotpSecret(secretBase32, staff.id);
+
+        await db
+            .update(staffUsers)
+            .set({
+                totpEnabled: true,
+                totpSecretEncrypted: encryptedSecret,
+                totpRecoveryCodes: hashedCodes,
+                totpEnabledAt: new Date(),
+                updatedAt: new Date(),
+            })
+            .where(eq(staffUsers.id, staff.id));
+
+        await redisClient.del(pendingKey);
+
+        // Revoke all other pre-MFA device sessions and re-sign the current device's access cookie
+        // with an iatMs strictly after staff_revoked_before so this session continues seamlessly.
+        const currentRefreshToken = req.cookies?.staff_refresh_token;
+        const currentRefreshHash = currentRefreshToken
+            ? crypto.createHash('sha256').update(currentRefreshToken).digest('hex')
+            : null;
+        const revokedOtherSessions = await revokeOtherStaffSessions(staff.id, currentRefreshHash);
+        await new Promise((resolve) => setTimeout(resolve, 2));
+
+        const remainingSeconds =
+            typeof req.staff?.jwtExp === 'number'
+                ? Math.max(60, Math.floor(req.staff.jwtExp - Date.now() / 1000))
+                : ACCESS_TOKEN_MAX_TTL;
+        const freshAccessToken = signStaffAccessToken(
+            {
+                id: staff.id,
+                email: staff.email,
+                role: staff.role,
+                permissions: (staff.permissions as string[]) || [],
+            },
+            remainingSeconds
+        );
+        setStaffAccessCookie(res, freshAccessToken, remainingSeconds * 1000);
+
+        await recordStaffAuditLog(req, {
+            actorStaffId: staff.id,
+            actorEmail: staff.email,
+            action: 'staff.mfa.enabled',
+            targetType: 'staff',
+            targetId: staff.id,
+            metadata: { recoveryCodesIssued: plainCodes.length, revokedOtherSessions },
+        });
+
+        return res.json({
+            enabled: true,
+            recoveryCodes: plainCodes,
+            revokedOtherSessions,
+        });
+    } catch (error) {
+        console.error('Enable Staff MFA Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+export const disableStaffMfa = async (req: Request, res: Response) => {
+    try {
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const { currentPassword, code } = req.body;
+        const [staff] = await db
+            .select()
+            .from(staffUsers)
+            .where(and(eq(staffUsers.id, staffId), eq(staffUsers.isActive, true)))
+            .limit(1);
+
+        if (!staff) {
+            return res.status(404).json({ error: 'Staff member not found' });
+        }
+        if (!staff.totpEnabled || !staff.totpSecretEncrypted) {
+            return res.status(400).json({ error: 'Two-factor authentication is not enabled' });
+        }
+
+        const passwordMatches = await bcrypt.compare(currentPassword, staff.passwordHash);
+        if (!passwordMatches) {
+            return res.status(400).json({ error: 'Incorrect current password' });
+        }
+
+        const secretBase32 = decryptStaffTotpSecret(staff.totpSecretEncrypted, staff.id);
+        if (!secretBase32) {
+            return res.status(500).json({ error: 'Unable to validate stored MFA secret' });
+        }
+
+        const storedRecoveryHashes = Array.isArray(staff.totpRecoveryCodes)
+            ? (staff.totpRecoveryCodes as string[])
+            : [];
+        const validTotp = await verifyTotpCodeWithReplayGuard(staff.id, secretBase32, code);
+        const validRecoveryIdx = validTotp
+            ? -1
+            : findMatchingRecoveryCodeIndex(staff.id, code, storedRecoveryHashes);
+
+        if (!validTotp && validRecoveryIdx === -1) {
+            return res.status(400).json({ error: 'Invalid authenticator or recovery code' });
+        }
+
+        await db
+            .update(staffUsers)
+            .set({
+                totpEnabled: false,
+                totpSecretEncrypted: null,
+                totpRecoveryCodes: [],
+                totpEnabledAt: null,
+                updatedAt: new Date(),
+            })
+            .where(eq(staffUsers.id, staff.id));
+
+        await recordStaffAuditLog(req, {
+            actorStaffId: staff.id,
+            actorEmail: staff.email,
+            action: 'staff.mfa.disabled',
+            targetType: 'staff',
+            targetId: staff.id,
+            metadata: { method: validTotp ? 'totp' : 'recovery_code' },
+        });
+
+        return res.json({ enabled: false });
+    } catch (error) {
+        console.error('Disable Staff MFA Error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
+
+async function resolveStaffGraceRotation(
+    hashedToken: string,
+    cachedRotation: string,
+    req: Request,
+    res: Response
+): Promise<boolean> {
+    try {
+        const decryptedJson = decryptGracePayload(cachedRotation, 'staff', hashedToken);
+        if (!decryptedJson) {
+            return false;
+        }
+        const rotationData = JSON.parse(decryptedJson);
+        const rotatedStaffId = rotationData.staff?.id;
+        const rotatedNewHash = rotationData.refreshToken
+            ? crypto.createHash('sha256').update(rotationData.refreshToken).digest('hex')
+            : null;
+
+        if (rotatedStaffId) {
+            const keys = [
+                `staff_active:${rotatedStaffId}`,
+                `staff_revoked_before:${rotatedStaffId}`,
+                ...(rotatedNewHash ? [`staff_refresh:${rotatedNewHash}`] : []),
+            ];
+            const [activeFlag, revokedBefore, activeNewSessionOwner] = await redisClient.mget(...keys);
+
+            const sessionStillValid =
+                activeFlag !== '0' &&
+                (!rotatedNewHash || activeNewSessionOwner === rotatedStaffId);
+
+            let issuedBeforeRevocation = false;
+            if (revokedBefore && rotationData.accessToken) {
+                const decodedCached = jwt.decode(rotationData.accessToken) as { iat?: number; iatMs?: number } | null;
+                issuedBeforeRevocation = decodedCached
+                    ? isTokenIssuedBeforeRevocation(decodedCached, revokedBefore)
+                    : true;
+            }
+
+            if (!sessionStillValid || issuedBeforeRevocation) {
+                await redisClient.del(`staff_rotated:${hashedToken}`);
+                clearStaffCookies(res);
+                res.status(401).json({ error: 'Invalid or expired staff session' });
+                return true;
+            }
+        }
+        setStaffCookies(res, rotationData.accessToken, rotationData.refreshToken);
+        res.json(
+            shouldIncludeTokensInBody(req)
+                ? rotationData
+                : { staff: rotationData.staff }
+        );
+        return true;
+    } catch {
+        // Ignore parse errors and fall through
+        return false;
+    }
+}
+
 export const staffRefresh = async (req: Request, res: Response) => {
     try {
         const { refreshToken } = req.body || {};
@@ -146,117 +637,132 @@ export const staffRefresh = async (req: Request, res: Response) => {
         }
 
         const hashedToken = crypto.createHash('sha256').update(tokenToVerify).digest('hex');
+        const rotatedKey = `staff_rotated:${hashedToken}`;
+        const refreshKey = `staff_refresh:${hashedToken}`;
+        const lockKey = `staff_refresh_lock:${hashedToken}`;
 
-        // Idempotent multi-tab concurrency check (honoring active, revoked & logout status):
-        // If another tab recently rotated this token within 30 seconds, return the already generated new tokens.
-        const cachedRotation = await redisClient.get(`staff_rotated:${hashedToken}`);
-        if (cachedRotation) {
-            try {
-                const rotationData = JSON.parse(cachedRotation);
-                const rotatedStaffId = rotationData.staff?.id;
-                const rotatedNewHash = rotationData.refreshToken
-                    ? crypto.createHash('sha256').update(rotationData.refreshToken).digest('hex')
-                    : null;
-
-                if (rotatedStaffId) {
-                    const keys = [
-                        `staff_active:${rotatedStaffId}`,
-                        `staff_revoked_before:${rotatedStaffId}`,
-                        ...(rotatedNewHash ? [`staff_refresh:${rotatedNewHash}`] : []),
-                    ];
-                    const [activeFlag, revokedBefore, activeNewSessionOwner] = await redisClient.mget(...keys);
-
-                    const sessionStillValid =
-                        activeFlag !== '0' &&
-                        (!rotatedNewHash || activeNewSessionOwner === rotatedStaffId);
-
-                    let issuedBeforeRevocation = false;
-                    if (revokedBefore && rotationData.accessToken) {
-                        const decodedCached = jwt.decode(rotationData.accessToken) as { iat?: number; iatMs?: number } | null;
-                        issuedBeforeRevocation = decodedCached
-                            ? isTokenIssuedBeforeRevocation(decodedCached, revokedBefore)
-                            : true;
-                    }
-
-                    if (!sessionStillValid || issuedBeforeRevocation) {
-                        await redisClient.del(`staff_rotated:${hashedToken}`);
-                        clearStaffCookies(res);
-                        return res.status(401).json({ error: 'Invalid or expired staff session' });
-                    }
-                }
-                setStaffCookies(res, rotationData.accessToken, rotationData.refreshToken);
-                return res.json(
-                    shouldIncludeTokensInBody(req)
-                        ? rotationData
-                        : { staff: rotationData.staff }
-                );
-            } catch {
-                // Ignore parse errors and fall through
-            }
+        // 1. Fast-path idempotent 30s multi-tab concurrency check (no lock needed when already rotated)
+        const fastCachedRotation = await redisClient.get(rotatedKey);
+        if (fastCachedRotation && await resolveStaffGraceRotation(hashedToken, fastCachedRotation, req, res)) {
+            return;
         }
 
-        const staffId = await redisClient.get(`staff_refresh:${hashedToken}`);
+        // 2. Acquire per-hash claim lock to serialize simultaneous staff refresh attempts for the same token
+        let lockToken = await acquireRefreshRotationLock(lockKey);
 
-        if (!staffId) {
-            // Detect replay of an already-rotated staff refresh token after its grace window & revoke the token family
-            const reused = await detectAndHandleStaffRefreshReuse(hashedToken);
-            if (reused) {
-                await recordStaffAuditLog(req, {
-                    actorStaffId: reused.userId,
-                    action: 'staff.token.reuse_detected',
-                    targetType: 'session',
-                    targetId: reused.familyId,
-                    metadata: { familyId: reused.familyId },
+        if (!lockToken) {
+            const waited = await waitForConcurrentRefreshRotation(rotatedKey, lockKey);
+            if (waited.cachedRotation && await resolveStaffGraceRotation(hashedToken, waited.cachedRotation, req, res)) {
+                return;
+            }
+
+            if (!waited.lockReleased) {
+                return res.status(503).json({
+                    error: 'Staff session refresh is already in progress. Please retry shortly.',
                 });
             }
-            clearStaffCookies(res);
-            return res.status(401).json({ error: 'Invalid or expired staff session' });
-        }
 
-        const [staff] = await db
-            .select()
-            .from(staffUsers)
-            .where(eq(staffUsers.id, staffId))
-            .limit(1);
-
-        if (!staff || !staff.isActive) {
-            await revokeAllStaffSessions(staffId, true);
-            clearStaffCookies(res);
-            return res.status(401).json({ error: 'Staff account not found or disabled' });
-        }
-
-        const newTokens = generateStaffTokens(staff);
-        const newHashedToken = crypto.createHash('sha256').update(newTokens.refreshToken).digest('hex');
-
-        const responsePayload = {
-            accessToken: newTokens.accessToken,
-            refreshToken: newTokens.refreshToken,
-            staff: {
-                id: staff.id,
-                email: staff.email,
-                role: staff.role,
-                permissions: (staff.permissions as string[]) || [],
-                firstName: staff.firstName,
-                lastName: staff.lastName,
-                avatarUrl: staff.avatarUrl
+            const tokenStillPresent = await redisClient.exists(refreshKey);
+            if (!tokenStillPresent) {
+                const lateCachedRotation = await redisClient.get(rotatedKey);
+                if (lateCachedRotation && await resolveStaffGraceRotation(hashedToken, lateCachedRotation, req, res)) {
+                    return;
+                }
+                clearStaffCookies(res);
+                return res.status(401).json({ error: 'Invalid or expired staff session' });
             }
-        };
 
-        await rotateStaffSession(
-            staff.id,
-            hashedToken,
-            newHashedToken,
-            staff.role,
-            (staff.permissions as string[]) || [],
-            JSON.stringify(responsePayload)
-        );
+            lockToken = await acquireRefreshRotationLock(lockKey);
+            if (!lockToken) {
+                const retryWait = await waitForConcurrentRefreshRotation(rotatedKey, lockKey);
+                if (retryWait.cachedRotation && await resolveStaffGraceRotation(hashedToken, retryWait.cachedRotation, req, res)) {
+                    return;
+                }
+                return res.status(503).json({
+                    error: 'Staff session refresh is already in progress. Please retry shortly.',
+                });
+            }
+        }
 
-        setStaffCookies(res, newTokens.accessToken, newTokens.refreshToken);
-        return res.json(
-            shouldIncludeTokensInBody(req)
-                ? responsePayload
-                : { staff: responsePayload.staff }
-        );
+        try {
+            // 3. Double-check grace cache inside lock in case another worker rotated just before we acquired the lock
+            const lockedCachedRotation = await redisClient.get(rotatedKey);
+            if (lockedCachedRotation && await resolveStaffGraceRotation(hashedToken, lockedCachedRotation, req, res)) {
+                return;
+            }
+
+            const staffId = await redisClient.get(refreshKey);
+
+            if (!staffId) {
+                // Detect replay of an already-rotated staff refresh token after its grace window & revoke the token family
+                const reused = await detectAndHandleStaffRefreshReuse(hashedToken);
+                if (reused) {
+                    await recordStaffAuditLog(req, {
+                        actorStaffId: reused.userId,
+                        action: 'staff.token.reuse_detected',
+                        targetType: 'session',
+                        targetId: reused.familyId,
+                        metadata: { familyId: reused.familyId },
+                    });
+                }
+                clearStaffCookies(res);
+                return res.status(401).json({ error: 'Invalid or expired staff session' });
+            }
+
+            const [staff] = await db
+                .select()
+                .from(staffUsers)
+                .where(eq(staffUsers.id, staffId))
+                .limit(1);
+
+            if (!staff || !staff.isActive) {
+                await revokeAllStaffSessions(staffId, true);
+                clearStaffCookies(res);
+                return res.status(401).json({ error: 'Staff account not found or disabled' });
+            }
+
+            const newTokens = generateStaffTokens(staff);
+            const newHashedToken = crypto.createHash('sha256').update(newTokens.refreshToken).digest('hex');
+
+            const responsePayload = {
+                accessToken: newTokens.accessToken,
+                refreshToken: newTokens.refreshToken,
+                staff: {
+                    id: staff.id,
+                    email: staff.email,
+                    role: staff.role,
+                    permissions: (staff.permissions as string[]) || [],
+                    firstName: staff.firstName,
+                    lastName: staff.lastName,
+                    avatarUrl: staff.avatarUrl,
+                    totpEnabled: staff.totpEnabled,
+                }
+            };
+
+            const encryptedGracePayload = encryptGracePayload(
+                JSON.stringify(responsePayload),
+                'staff',
+                hashedToken
+            );
+
+            await rotateStaffSession(
+                staff.id,
+                hashedToken,
+                newHashedToken,
+                staff.role,
+                (staff.permissions as string[]) || [],
+                encryptedGracePayload
+            );
+
+            setStaffCookies(res, newTokens.accessToken, newTokens.refreshToken);
+            return res.json(
+                shouldIncludeTokensInBody(req)
+                    ? responsePayload
+                    : { staff: responsePayload.staff }
+            );
+        } finally {
+            await releaseRefreshRotationLock(lockKey, lockToken);
+        }
     } catch (error) {
         console.error('Staff Refresh Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
@@ -274,21 +780,16 @@ export const staffLogout = async (req: Request, res: Response) => {
         const accessToken =
             req.headers.authorization?.split(' ')[1] ||
             req.cookies?.storefront_staff_token;
-        if (accessToken) {
-            try {
-                const decoded = verifyStaffAccessToken(accessToken);
-                await recordStaffAuditLog(req, {
-                    actorStaffId: decoded.id || decoded.sub,
-                    actorEmail: decoded.email ?? null,
-                    action: 'staff.logout',
-                    targetType: 'staff',
-                    targetId: decoded.id || decoded.sub,
-                });
-            } catch {
-                // Token already expired or invalid
-            }
+        const blacklistResult = await blacklistStaffAccessToken(accessToken);
+        if (blacklistResult.newlyRevoked && blacklistResult.staffId) {
+            await recordStaffAuditLog(req, {
+                actorStaffId: blacklistResult.staffId,
+                actorEmail: blacklistResult.email ?? null,
+                action: 'staff.logout',
+                targetType: 'staff',
+                targetId: blacklistResult.staffId,
+            });
         }
-        await blacklistStaffAccessToken(accessToken);
 
         clearStaffCookies(res);
         return res.json({ message: 'Staff logged out successfully' });
@@ -378,7 +879,8 @@ export const acceptStaffInvite = async (req: Request, res: Response) => {
             permissions: (newStaff.permissions as string[]) || [],
             firstName: newStaff.firstName,
             lastName: newStaff.lastName,
-            avatarUrl: newStaff.avatarUrl
+            avatarUrl: newStaff.avatarUrl,
+            totpEnabled: newStaff.totpEnabled,
         };
 
         return res.status(201).json(
@@ -392,7 +894,7 @@ export const acceptStaffInvite = async (req: Request, res: Response) => {
         }
         // Restore invite token if a transient DB/infra error occurred before insert succeeded
         if (consumedInviteStr) {
-            await redisClient.set(inviteKey, consumedInviteStr, 'EX', remainingInviteTtl).catch(() => {});
+            await redisClient.set(inviteKey, consumedInviteStr, 'EX', remainingInviteTtl).catch(() => { });
         }
         console.error('Accept Staff Invite Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
@@ -400,6 +902,7 @@ export const acceptStaffInvite = async (req: Request, res: Response) => {
 };
 
 export const staffForgotPassword = async (req: Request, res: Response) => {
+    const startedAt = Date.now();
     try {
         const email = String(req.body.email).trim().toLowerCase();
         const [staff] = await db
@@ -417,54 +920,77 @@ export const staffForgotPassword = async (req: Request, res: Response) => {
             const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
             const resetLink = `${frontendUrl}/staff/reset-password?token=${token}&email=${encodeURIComponent(email)}`;
 
-            await sendEmail({
-                to: email,
-                subject: 'Staff Password Reset Request',
-                html: `<p>Click <a href="${resetLink}">here</a> to reset your staff password. This link expires in 15 minutes.</p>`
-            });
+            try {
+                await sendEmail({
+                    to: email,
+                    subject: 'Staff Password Reset Request',
+                    html: `<p>Click <a href="${resetLink}">here</a> to reset your staff password. This link expires in 15 minutes.</p>`
+                });
+            } catch (emailErr) {
+                await redisClient.del(`staff_reset:${email}`).catch(() => { });
+                throw emailErr;
+            }
         }
 
+        await enforceMinimumResponseTime(startedAt);
         return res.json({ message: 'If a staff account with that email exists, we sent a password reset link.' });
     } catch (error) {
+        if (error instanceof EmailDeliveryError) {
+            return res.status(503).json({
+                error: 'Unable to send password reset email right now. Please try again shortly.'
+            });
+        }
         console.error('Staff Forgot Password Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
 };
 
 export const staffResetPassword = async (req: Request, res: Response) => {
-    try {
-        const { token, newPassword } = req.body;
-        const email = String(req.body.email).trim().toLowerCase();
-        const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
-        const storedToken = await redisClient.get(`staff_reset:${email}`);
+    const email = String(req.body.email).trim().toLowerCase();
+    const resetKey = `staff_reset:${email}`;
+    const hashedToken = crypto.createHash('sha256').update(req.body.token).digest('hex');
+    let consumedTtlSec = 0;
 
-        if (!storedToken || !timingSafeEqualStrings(storedToken, hashedToken)) {
+    try {
+        const { newPassword } = req.body;
+
+        const { consumed, remainingTtlSec } = await consumeMatchingResetToken(resetKey, hashedToken);
+        if (!consumed) {
             return res.status(400).json({ error: 'Invalid or expired reset token' });
         }
+        consumedTtlSec = remainingTtlSec;
 
         const newPasswordHash = await bcrypt.hash(newPassword, 12);
         const [updatedStaff] = await db
             .update(staffUsers)
-            .set({ passwordHash: newPasswordHash })
-            .where(eq(staffUsers.email, email))
+            .set({ passwordHash: newPasswordHash, updatedAt: new Date() })
+            .where(and(eq(staffUsers.email, email), eq(staffUsers.isActive, true)))
             .returning({ id: staffUsers.id });
 
-        await redisClient.del(`staff_reset:${email}`);
+        // Token was legitimately evaluated against DB — do not restore on post-check failure
+        consumedTtlSec = 0;
+
+        if (!updatedStaff?.id) {
+            return res.status(400).json({ error: 'Invalid or expired reset token' });
+        }
 
         // Immediately revoke all existing staff refresh & access tokens across all devices
-        if (updatedStaff?.id) {
-            await revokeAllStaffSessions(updatedStaff.id, false);
-            await recordStaffAuditLog(req, {
-                actorStaffId: updatedStaff.id,
-                actorEmail: email,
-                action: 'staff.password.reset',
-                targetType: 'staff',
-                targetId: updatedStaff.id,
-            });
-        }
+        await revokeAllStaffSessions(updatedStaff.id, false);
+        clearStaffCookies(res);
+        await recordStaffAuditLog(req, {
+            actorStaffId: updatedStaff.id,
+            actorEmail: email,
+            action: 'staff.password.reset',
+            targetType: 'staff',
+            targetId: updatedStaff.id,
+        });
 
         return res.json({ message: 'Staff password has been reset successfully.' });
     } catch (error) {
+        // Restore reset token only if a transient infrastructure error occurred before DB commit
+        if (consumedTtlSec > 0) {
+            await redisClient.set(resetKey, hashedToken, 'EX', consumedTtlSec).catch(() => { });
+        }
         console.error('Staff Reset Password Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
@@ -472,25 +998,28 @@ export const staffResetPassword = async (req: Request, res: Response) => {
 
 export const getStaffProfile = async (req: Request, res: Response) => {
     try {
-        const staffId = req.staff?.id || req.user?.id;
+        const staffId = req.staff?.id;
         if (!staffId) {
             return res.status(401).json({ error: 'Staff authentication required' });
         }
 
-        const [staff] = await db
-            .select({
-                id: staffUsers.id,
-                email: staffUsers.email,
-                role: staffUsers.role,
-                permissions: staffUsers.permissions,
-                firstName: staffUsers.firstName,
-                lastName: staffUsers.lastName,
-                avatarUrl: staffUsers.avatarUrl,
-                createdAt: staffUsers.createdAt
-            })
-            .from(staffUsers)
-            .where(eq(staffUsers.id, staffId))
-            .limit(1);
+        const [staff] = await withStaffTransaction(staffId, async (tx) => {
+            return await tx
+                .select({
+                    id: staffUsers.id,
+                    email: staffUsers.email,
+                    role: staffUsers.role,
+                    permissions: staffUsers.permissions,
+                    firstName: staffUsers.firstName,
+                    lastName: staffUsers.lastName,
+                    avatarUrl: staffUsers.avatarUrl,
+                    totpEnabled: staffUsers.totpEnabled,
+                    createdAt: staffUsers.createdAt
+                })
+                .from(staffUsers)
+                .where(eq(staffUsers.id, staffId))
+                .limit(1);
+        });
 
         if (!staff) {
             return res.status(404).json({ error: 'Staff member not found' });

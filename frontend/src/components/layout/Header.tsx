@@ -20,8 +20,9 @@ import {
 import { GlobalSearch } from './GlobalSearch';
 import { MobileMenu } from './MobileMenu';
 import { MegaMenu, type MegaMenuCategory } from './MegaMenu';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
+import { apiClient } from '@/lib/api';
 
 export function Header({ categories = [] }: { categories?: MegaMenuCategory[] }) {
   const { items, setIsOpen, fetchCart } = useCartStore();
@@ -29,6 +30,7 @@ export function Header({ categories = [] }: { categories?: MegaMenuCategory[] })
   const { staff, isAuthenticated: isStaffAuthenticated, logout: staffLogout } = useStaffAuthStore();
 
   const [mounted, setMounted] = useState(false);
+  const lastCustomerRevalidatedAtRef = useRef<number>(0);
 
   const handleLogout = async () => {
     await logout();
@@ -42,7 +44,55 @@ export function Header({ categories = [] }: { categories?: MegaMenuCategory[] })
 
   useEffect(() => {
     setMounted(true);
-    fetchCart();
+    let cancelled = false;
+
+    const revalidateCustomerSession = async () => {
+      const authState = useAuthStore.getState();
+      const staffState = useStaffAuthStore.getState();
+      if (!authState.isAuthenticated || staffState.isAuthenticated) return;
+
+      lastCustomerRevalidatedAtRef.current = Date.now();
+      try {
+        const { data } = await apiClient.get('/profile');
+        if (!cancelled && data) {
+          useAuthStore.getState().updateUser({
+            email: data.email,
+            firstName: data.firstName,
+            lastName: data.lastName,
+            avatarUrl: data.avatarUrl,
+          });
+        }
+      } catch (err: any) {
+        if (!cancelled && err?.response?.status === 401) {
+          useAuthStore.getState().setAuth(null);
+          fetchCart();
+        }
+      }
+    };
+
+    // Fetch cart first so optionalCustomerAuth seamlessly rotates any expired access cookie
+    // before background customer session revalidation runs (eliminates transient 401 noise).
+    (async () => {
+      await fetchCart();
+      if (!cancelled) {
+        await revalidateCustomerSession();
+      }
+    })();
+
+    const handleFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (Date.now() - lastCustomerRevalidatedAtRef.current < 30_000) return;
+      revalidateCustomerSession();
+    };
+
+    window.addEventListener('focus', handleFocusOrVisible);
+    document.addEventListener('visibilitychange', handleFocusOrVisible);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', handleFocusOrVisible);
+      document.removeEventListener('visibilitychange', handleFocusOrVisible);
+    };
   }, [fetchCart]);
 
   const totalItems = items.length;

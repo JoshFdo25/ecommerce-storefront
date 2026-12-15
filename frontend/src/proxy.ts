@@ -7,6 +7,11 @@ const textDecoder = new TextDecoder();
 const JWT_ISSUER = 'acme-store-api';
 const CUSTOMER_JWT_AUDIENCE = 'storefront-customer';
 const STAFF_JWT_AUDIENCE = 'storefront-staff';
+const REFRESH_TOKEN_HEX_REGEX = /^[0-9a-f]{80}$/i;
+
+function hasValidRefreshFormat(token: string | undefined): boolean {
+  return !!token && REFRESH_TOKEN_HEX_REGEX.test(token);
+}
 
 const cachedCryptoKeys = new Map<string, CryptoKey>();
 
@@ -156,19 +161,25 @@ export async function proxy(request: NextRequest) {
 
   const staffToken = request.cookies.get('storefront_staff_token')?.value;
   const staffRefreshToken = request.cookies.get('staff_refresh_token')?.value;
+  const hasValidStaffRefresh = hasValidRefreshFormat(staffRefreshToken);
 
   const customerToken = request.cookies.get('storefront_customer_token')?.value;
   const customerRefreshToken = request.cookies.get('customer_refresh_token')?.value;
+  const hasValidCustomerRefresh = hasValidRefreshFormat(customerRefreshToken);
 
   // 3. Staff Portal Routes (Strictly Staff — cryptographically verified with STAFF_JWT_SECRET)
   if (isStaffPortalRoute) {
-    if (!staffToken && !staffRefreshToken) {
+    if (!staffToken && !hasValidStaffRefresh) {
       const url = new URL('/staff/login', request.url);
       url.searchParams.set('callbackUrl', encodeURI(path));
-      return NextResponse.redirect(url);
+      const res = NextResponse.redirect(url);
+      if (staffRefreshToken) {
+        res.cookies.delete('staff_refresh_token');
+      }
+      return res;
     }
 
-    if (!staffToken && staffRefreshToken) {
+    if (!staffToken && hasValidStaffRefresh) {
       return NextResponse.next();
     }
 
@@ -187,13 +198,16 @@ export async function proxy(request: NextRequest) {
     }
 
     if (verified.expired) {
-      if (staffRefreshToken) {
+      if (hasValidStaffRefresh) {
         return NextResponse.next();
       }
       const url = new URL('/staff/login', request.url);
       url.searchParams.set('callbackUrl', encodeURI(path));
       const res = NextResponse.redirect(url);
       res.cookies.delete('storefront_staff_token');
+      if (staffRefreshToken) {
+        res.cookies.delete('staff_refresh_token');
+      }
       return res;
     }
 
@@ -204,8 +218,13 @@ export async function proxy(request: NextRequest) {
       : [];
 
     if (role !== 'admin') {
-      // 1. Members / Team management is Strictly Admin
-      if (path === '/staff/members' || path.startsWith('/staff/members/')) {
+      // 1. Members / Team management & Audit Logs are Strictly Admin
+      if (
+        path === '/staff/members' ||
+        path.startsWith('/staff/members/') ||
+        path === '/staff/audit-logs' ||
+        path.startsWith('/staff/audit-logs/')
+      ) {
         return NextResponse.redirect(new URL('/staff?denied=true', request.url));
       }
 
@@ -259,17 +278,21 @@ export async function proxy(request: NextRequest) {
       if (verifiedStaff && !verifiedStaff.expired) {
         return NextResponse.redirect(new URL('/staff', request.url));
       }
-    } else if (staffRefreshToken && !customerToken && !customerRefreshToken) {
+    } else if (hasValidStaffRefresh && !customerToken && !hasValidCustomerRefresh) {
       return NextResponse.redirect(new URL('/staff', request.url));
     }
 
-    if (!customerToken && !customerRefreshToken) {
+    if (!customerToken && !hasValidCustomerRefresh) {
       const url = new URL('/login', request.url);
       url.searchParams.set('callbackUrl', encodeURI(path));
-      return NextResponse.redirect(url);
+      const res = NextResponse.redirect(url);
+      if (customerRefreshToken) {
+        res.cookies.delete('customer_refresh_token');
+      }
+      return res;
     }
 
-    if (!customerToken && customerRefreshToken) {
+    if (!customerToken && hasValidCustomerRefresh) {
       return NextResponse.next();
     }
 
@@ -279,18 +302,20 @@ export async function proxy(request: NextRequest) {
       url.searchParams.set('callbackUrl', encodeURI(path));
       const res = NextResponse.redirect(url);
       res.cookies.delete('storefront_customer_token');
-      res.cookies.delete('storefront_access_token');
       return res;
     }
 
     if (verified.expired) {
-      if (customerRefreshToken) {
+      if (hasValidCustomerRefresh) {
         return NextResponse.next();
       }
       const url = new URL('/login', request.url);
       url.searchParams.set('callbackUrl', encodeURI(path));
       const res = NextResponse.redirect(url);
       res.cookies.delete('storefront_customer_token');
+      if (customerRefreshToken) {
+        res.cookies.delete('customer_refresh_token');
+      }
       return res;
     }
 

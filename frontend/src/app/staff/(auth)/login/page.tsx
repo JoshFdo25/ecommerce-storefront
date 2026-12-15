@@ -4,7 +4,7 @@ import { useState, useEffect, useRef, Suspense } from 'react';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Turnstile, type TurnstileInstance } from '@marsidev/react-turnstile';
-import { Eye, EyeOff, ShieldCheck, ArrowLeft } from 'lucide-react';
+import { Eye, EyeOff, ShieldCheck, ArrowLeft, KeyRound } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { toast } from 'sonner';
@@ -28,6 +28,9 @@ function StaffLoginContent() {
   const [isMounted, setIsMounted] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [cfToken, setCfToken] = useState<string | null>(null);
+  const [mfaChallenge, setMfaChallenge] = useState<{ mfaToken: string; email: string } | null>(null);
+  const [mfaCode, setMfaCode] = useState('');
+  const [useRecoveryCode, setUseRecoveryCode] = useState(false);
   const turnstileRef = useRef<TurnstileInstance | null>(null);
   const hasClearedStaleRef = useRef(false);
   const isSubmittingAuthRef = useRef(false);
@@ -69,6 +72,17 @@ function StaffLoginContent() {
         cfToken,
       });
 
+      if (response.data?.mfaRequired && response.data?.mfaToken) {
+        setMfaChallenge({
+          mfaToken: response.data.mfaToken,
+          email: response.data.email || data.email,
+        });
+        setMfaCode('');
+        setUseRecoveryCode(false);
+        toast.info('Enter your 2FA authenticator code to continue');
+        return;
+      }
+
       isSubmittingAuthRef.current = true;
       useAuthStore.getState().setAuth(null);
       setStaff(response.data.staff);
@@ -85,6 +99,131 @@ function StaffLoginContent() {
       setIsLoading(false);
     }
   };
+
+  const onVerifyMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mfaChallenge) return;
+
+    const trimmedCode = mfaCode.trim();
+    if (trimmedCode.length < 6) {
+      toast.error(useRecoveryCode ? 'Enter your 8-character recovery code' : 'Enter the 6-digit authenticator code');
+      return;
+    }
+
+    setIsLoading(true);
+    try {
+      const response = await apiClient.post('/admin/auth/login/mfa', {
+        mfaToken: mfaChallenge.mfaToken,
+        code: trimmedCode,
+      });
+
+      isSubmittingAuthRef.current = true;
+      useAuthStore.getState().setAuth(null);
+      setStaff(response.data.staff);
+
+      const safeCallbackUrl = getSafeCallbackUrl(callbackUrl, '/staff');
+      toast.success('Two-factor authentication verified');
+      window.location.href = safeCallbackUrl;
+    } catch (error: any) {
+      const status = error.response?.status;
+      const msg = error.response?.data?.error || 'Verification failed';
+      toast.error(msg);
+      if (status === 429 || /expired/i.test(msg)) {
+        setMfaChallenge(null);
+        setMfaCode('');
+        setCfToken(null);
+        turnstileRef.current?.reset();
+      }
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  if (mfaChallenge) {
+    return (
+      <motion.div
+        initial={{ opacity: 0, y: 15 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.35, ease: "easeOut" }}
+        className="space-y-8"
+      >
+        <div className="space-y-3 text-center">
+          <div className="inline-flex items-center justify-center p-3 bg-zinc-900 text-white dark:bg-white dark:text-zinc-900 rounded-2xl shadow-sm mb-2">
+            <KeyRound className="w-7 h-7" />
+          </div>
+          <h1 className="text-3xl font-bold tracking-tight">Two-Factor Verification</h1>
+          <p className="text-sm text-muted-foreground">
+            {useRecoveryCode
+              ? `Enter one of your single-use recovery codes for ${mfaChallenge.email}.`
+              : `Enter the 6-digit code from your authenticator app for ${mfaChallenge.email}.`}
+          </p>
+        </div>
+
+        <form onSubmit={onVerifyMfa} className="space-y-6">
+          <div className="space-y-2">
+            <FloatingInput
+              id="mfa-code"
+              label={useRecoveryCode ? 'Recovery Code (XXXX-XXXX)' : '6-Digit Authenticator Code'}
+              type="text"
+              inputMode={useRecoveryCode ? 'text' : 'numeric'}
+              autoComplete="one-time-code"
+              maxLength={useRecoveryCode ? 16 : 6}
+              value={mfaCode}
+              onChange={(e) =>
+                setMfaCode(
+                  useRecoveryCode
+                    ? e.target.value.toUpperCase()
+                    : e.target.value.replace(/\D/g, '').slice(0, 6)
+                )
+              }
+              autoFocus
+            />
+          </div>
+
+          <Button
+            type="submit"
+            className="w-full h-12 text-base font-medium rounded-xl shadow-sm transition-all"
+            disabled={isLoading || mfaCode.trim().length < 6}
+          >
+            {isLoading ? (
+              <span className="flex items-center gap-2">
+                <span className="h-4 w-4 rounded-full border-2 border-current border-t-transparent animate-spin" />
+                Verifying...
+              </span>
+            ) : (
+              'Verify & Access Portal'
+            )}
+          </Button>
+        </form>
+
+        <div className="flex flex-col items-center gap-3 pt-4 border-t border-border/60 text-xs">
+          <button
+            type="button"
+            onClick={() => {
+              setUseRecoveryCode(!useRecoveryCode);
+              setMfaCode('');
+            }}
+            className="font-medium text-primary hover:underline cursor-pointer"
+          >
+            {useRecoveryCode ? 'Use authenticator app code instead' : 'Lost your device? Use a recovery code'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMfaChallenge(null);
+              setMfaCode('');
+              setCfToken(null);
+              turnstileRef.current?.reset();
+            }}
+            className="inline-flex items-center text-muted-foreground hover:text-foreground transition-colors gap-1.5 cursor-pointer"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            Back to Staff Login
+          </button>
+        </div>
+      </motion.div>
+    );
+  }
 
   return (
     <motion.div

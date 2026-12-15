@@ -1,12 +1,10 @@
-import Redis from 'ioredis';
-
-const redis = new Redis(process.env.UPSTASH_REDIS_URL || process.env.REDIS_URL || '');
+import { redisClient } from './redis';
 
 /**
  * Gets the current global catalog version from Redis.
  */
 export const getCatalogVersion = async (): Promise<string> => {
-    const version = await redis.get('catalog_version');
+    const version = await redisClient.get('catalog_version');
     return version || '1';
 };
 
@@ -14,7 +12,7 @@ export const getCatalogVersion = async (): Promise<string> => {
  * Increments the global catalog version in Redis, instantly invalidating all search caches.
  */
 export const bumpCatalogVersion = async (): Promise<void> => {
-    await redis.incr('catalog_version');
+    await redisClient.incr('catalog_version');
 };
 
 /**

@@ -21,8 +21,10 @@ export const createCheckoutSession = async (req: Request, res: Response) => {
             if (guestSessionId) {
                 await migrateGuestCartToCustomer(customerId, guestSessionId);
             }
-            const items = await db.select().from(cartItems).where(eq(cartItems.customerId, customerId));
-            cartToProcess = items.map(i => ({ productId: i.productId, quantity: i.quantity }));
+            const items = await withCustomerTransaction(customerId, async (tx) => {
+                return await tx.select().from(cartItems).where(eq(cartItems.customerId, customerId));
+            });
+            cartToProcess = items.map((i: any) => ({ productId: i.productId, quantity: i.quantity }));
         } else if (guestSessionId) {
             const rawItems = await redisClient.hgetall(`guest_cart:${guestSessionId}`);
             cartToProcess = Object.entries(rawItems).map(([productId, dataStr]) => ({
@@ -55,8 +57,9 @@ export const createCheckoutSession = async (req: Request, res: Response) => {
                     throw new Error(`Item ${item.productId} is out of stock`);
                 }
 
-                totalAmount += (product.price * item.quantity);
-                processedItems.push({ product, quantity: item.quantity });
+                const unitPrice = Number(product.price);
+                totalAmount += (unitPrice * item.quantity);
+                processedItems.push({ product: { ...product, price: unitPrice }, quantity: item.quantity });
 
                 // Create Inventory Reservation (holds stock for 15 minutes)
                 await tx.execute(sql`
@@ -94,7 +97,7 @@ export const createCheckoutSession = async (req: Request, res: Response) => {
                     : [];
 
                 // Check for duplicate address to avoid redundancy
-                const isDuplicate = currentAddresses.some((addr: any) => 
+                const isDuplicate = currentAddresses.some((addr: any) =>
                     addr.addressLine1?.trim().toLowerCase() === shippingAddress.addressLine1?.trim().toLowerCase() &&
                     addr.city?.trim().toLowerCase() === shippingAddress.city?.trim().toLowerCase() &&
                     addr.state?.trim().toLowerCase() === shippingAddress.state?.trim().toLowerCase() &&
@@ -179,7 +182,7 @@ export const createCheckoutSession = async (req: Request, res: Response) => {
 
 export const stripeWebhook = async (req: Request, res: Response) => {
     const sig = req.headers['stripe-signature'];
-    
+
     let event: Stripe.Event;
     try {
         event = stripe.webhooks.constructEvent(req.body, sig!, process.env.STRIPE_WEBHOOK_SECRET!);
@@ -203,7 +206,7 @@ export const stripeWebhook = async (req: Request, res: Response) => {
             // Fulfill the order
             await db.transaction(async (tx) => {
                 await tx.execute(sql`UPDATE orders SET status = 'processing' WHERE id = ${orderId}`);
-                
+
                 const items = await tx.execute(sql`SELECT product_id, quantity FROM order_items WHERE order_id = ${orderId}`);
                 for (const item of items.rows) {
                     if (shopperId === 'guest') {

@@ -101,7 +101,7 @@ function CheckoutSuccessContent() {
       useStaffAuthStore.getState().setStaff(null);
       setAuth(res.data.user);
       toast.success('Successfully logged in and linked order!');
-      setTimeout(() => router.push('/profile'), 1500);
+      setTimeout(() => { window.location.href = '/profile'; }, 1500);
     } catch (error: any) {
       setCfToken(null);
       turnstileRef.current?.reset();
@@ -126,8 +126,8 @@ function CheckoutSuccessContent() {
       setAuth(res.data.user);
       toast.success('Account created successfully!');
       
-      // Guest orders are now linked! 
-      setTimeout(() => router.push('/profile'), 1500);
+      // Guest orders are now linked! Hard navigation bypasses any stale router redirect cache.
+      setTimeout(() => { window.location.href = '/profile'; }, 1500);
     } catch (error: any) {
       toast.error('Verification failed', {
         description: error.response?.data?.error || 'Invalid code'

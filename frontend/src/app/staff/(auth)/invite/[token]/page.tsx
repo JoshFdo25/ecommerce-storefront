@@ -1,7 +1,7 @@
 'use client';
 
-import { useState } from 'react';
-import { useParams, useRouter } from 'next/navigation';
+import { useState, useEffect } from 'react';
+import { useParams } from 'next/navigation';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { Eye, EyeOff, ShieldCheck, Check, X } from 'lucide-react';
@@ -16,10 +16,19 @@ import { AcceptInviteSchema, AcceptInviteFormData } from '@/lib/validations';
 
 export default function InviteAcceptancePage() {
     const params = useParams();
-    const router = useRouter();
     const { setStaff } = useStaffAuthStore();
     
-    const token = params?.token as string;
+    const [token, setToken] = useState<string>(() => (typeof params?.token === 'string' ? params.token : ''));
+
+    useEffect(() => {
+        if (typeof params?.token === 'string' && params.token) {
+            setToken(params.token);
+        }
+        // Scrub the raw invite token from the browser URL bar & history immediately after capture
+        if (typeof window !== 'undefined' && window.location.pathname !== '/staff/invite') {
+            window.history.replaceState(null, '', '/staff/invite');
+        }
+    }, [params?.token]);
 
     const [isLoading, setIsLoading] = useState(false);
     const [showPassword, setShowPassword] = useState(false);

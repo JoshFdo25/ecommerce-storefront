@@ -146,3 +146,18 @@ export const UpdateProfileSchema = z.object({
     shippingAddress: z.array(AddressItemSchema).optional().nullable(),
 });
 
+export const StaffMfaVerifyLoginSchema = z.object({
+    mfaToken: z.string().min(32).max(128),
+    code: z.string().trim().min(6).max(20),
+}).strict();
+
+export const StaffMfaEnableSchema = z.object({
+    currentPassword: z.string().min(1, 'Current password is required'),
+    code: z.string().trim().regex(/^\d{6}$/, 'Enter a 6-digit authenticator code'),
+}).strict();
+
+export const StaffMfaDisableSchema = z.object({
+    currentPassword: z.string().min(1, 'Current password is required'),
+    code: z.string().trim().min(6, 'Enter your authenticator or recovery code').max(20),
+}).strict();
+

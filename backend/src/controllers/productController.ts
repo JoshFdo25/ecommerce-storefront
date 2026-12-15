@@ -1,7 +1,7 @@
 import { Request, Response } from 'express';
-import { db } from '../db';
 import { products } from '../db/schema';
 import { eq } from 'drizzle-orm';
+import { withStaffTransaction } from '../db/utils';
 import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
 
@@ -12,7 +12,13 @@ const supabase = createClient(supabaseUrl, supabaseKey);
 
 export const uploadProductImages = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { id: productId } = req.params;
+    const staffId = req.staff?.id;
+    if (!staffId) {
+      res.status(401).json({ error: 'Staff authentication required' });
+      return;
+    }
+
+    const productId = String(req.params.id);
     const files = req.files as Express.Multer.File[];
 
     if (!files || files.length === 0) {
@@ -20,10 +26,12 @@ export const uploadProductImages = async (req: Request, res: Response): Promise<
       return;
     }
 
-    // 0. Cleanup old images to prevent storage bloat
-    const existingProduct = await db.query.products.findFirst({
-      where: eq(products.id, productId),
-      columns: { images: true }
+    // 0. Cleanup old images to prevent storage bloat (read under staff RLS)
+    const existingProduct = await withStaffTransaction(staffId, async (tx) => {
+      return await tx.query.products.findFirst({
+        where: eq(products.id, productId),
+        columns: { images: true }
+      });
     });
 
     if (existingProduct?.images && Array.isArray(existingProduct.images) && existingProduct.images.length > 0) {
@@ -86,10 +94,12 @@ export const uploadProductImages = async (req: Request, res: Response): Promise<
       })
     );
 
-    // 4. Update Database (Replaces existing)
-    await db.update(products)
-      .set({ images: imageUrls })
-      .where(eq(products.id, productId));
+    // 4. Update Database under staff RLS (Replaces existing)
+    await withStaffTransaction(staffId, async (tx) => {
+      await tx.update(products)
+        .set({ images: imageUrls })
+        .where(eq(products.id, productId));
+    });
 
     res.status(200).json({
       message: 'Product images uploaded successfully',

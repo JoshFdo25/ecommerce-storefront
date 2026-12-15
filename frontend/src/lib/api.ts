@@ -31,11 +31,18 @@ const AUTH_INTERCEPTOR_EXCLUDED_PATHS = new Set([
   '/auth/logout',
   '/admin/auth/refresh',
   '/admin/auth/login',
+  '/admin/auth/login/mfa',
   '/admin/auth/logout',
   '/staff/auth/refresh',
   '/staff/auth/login',
+  '/staff/auth/login/mfa',
   '/staff/auth/logout',
 ]);
+
+const isAuthoritativeAuthRejection = (err: unknown): boolean => {
+  const status = (err as any)?.response?.status;
+  return status === 400 || status === 401 || status === 403;
+};
 
 const isAuthExcludedRequest = (url?: string): boolean => {
   if (!url) return false;
@@ -66,15 +73,17 @@ apiClient.interceptors.response.use(
       const errorMessage = error.response?.data?.error;
       const isStaffError = typeof errorMessage === 'string' && /staff/i.test(errorMessage);
       
-      const isStaffEndpoint = 
-        reqUrl.startsWith('/admin') || 
-        reqUrl.includes('/admin/') || 
-        reqUrl.startsWith('/staff') || 
-        reqUrl.includes('/staff/') || 
+      const method = (originalRequest.method || 'get').toLowerCase();
+      const isMutatingMethod = method !== 'get' && method !== 'head' && method !== 'options';
+      const isStaffEndpoint =
+        reqUrl.startsWith('/admin') ||
+        reqUrl.includes('/admin/') ||
+        reqUrl.startsWith('/staff') ||
+        reqUrl.includes('/staff/') ||
         reqUrl.startsWith('/catalog/admin') ||
-        reqUrl.includes('/catalog/products') ||
-        reqUrl.includes('/catalog/categories') ||
-        (reqUrl.includes('/products/') && originalRequest.method !== 'get');
+        ((reqUrl.includes('/catalog/products') ||
+          reqUrl.includes('/catalog/categories') ||
+          reqUrl.includes('/products/')) && isMutatingMethod);
 
       const isStaffContext = typeof window !== 'undefined' && (
         window.location.pathname.startsWith('/staff') || 
@@ -120,12 +129,14 @@ apiClient.interceptors.response.use(
         } catch (err) {
           processQueue(failedStaffQueue, err, null);
           failedStaffQueue = [];
-          await useStaffAuthStore.getState().logout();
-          if (typeof window !== 'undefined' && (
-            window.location.pathname.startsWith('/staff') || 
-            window.location.pathname.startsWith('/dashboard')
-          )) {
-            window.location.href = '/staff/login';
+          if (isAuthoritativeAuthRejection(err)) {
+            await useStaffAuthStore.getState().logout();
+            if (typeof window !== 'undefined' && (
+              window.location.pathname.startsWith('/staff') || 
+              window.location.pathname.startsWith('/dashboard')
+            )) {
+              window.location.href = '/staff/login';
+            }
           }
           return Promise.reject(err);
         } finally {
@@ -172,9 +183,11 @@ apiClient.interceptors.response.use(
         } catch (err) {
           processQueue(failedCustomerQueue, err, null);
           failedCustomerQueue = [];
-          await useAuthStore.getState().logout();
-          if (typeof window !== 'undefined' && window.location.pathname.startsWith('/profile')) {
-            window.location.href = '/login';
+          if (isAuthoritativeAuthRejection(err)) {
+            await useAuthStore.getState().logout();
+            if (typeof window !== 'undefined' && window.location.pathname.startsWith('/profile')) {
+              window.location.href = '/login';
+            }
           }
           return Promise.reject(err);
         } finally {

@@ -13,6 +13,8 @@ import {
     Tags,
     Users,
     UserPlus,
+    ScrollText,
+    KeyRound,
     LogOut,
     Store,
     ChevronUp,
@@ -149,8 +151,10 @@ export default function DashboardLayout({
             { name: 'Customers', href: '/staff/customers', icon: Users }
         ] : []),
         ...(isAdmin ? [
-            { name: 'Members', href: '/staff/members', icon: UserPlus }
-        ] : [])
+            { name: 'Members', href: '/staff/members', icon: UserPlus },
+            { name: 'Audit Logs', href: '/staff/audit-logs', icon: ScrollText }
+        ] : []),
+        { name: 'Security & 2FA', href: '/staff/security', icon: KeyRound }
     ];
 
     const getPageTitle = (path: string) => {
@@ -162,6 +166,8 @@ export default function DashboardLayout({
         if (path === '/staff/categories') return 'Categories';
         if (path === '/staff/customers') return 'Customers';
         if (path === '/staff/members') return 'Members';
+        if (path === '/staff/audit-logs') return 'Audit Logs';
+        if (path === '/staff/security') return 'Security & 2FA';
 
         const segments = path.split('/').filter(Boolean);
         const last = segments[segments.length - 1] || 'Overview';

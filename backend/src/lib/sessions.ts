@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import crypto from 'crypto';
 import { redisClient } from './redis';
+import { timingSafeEqualStrings } from './crypto';
 import {
     ACCESS_TOKEN_MAX_TTL,
     signCustomerAccessToken,
@@ -19,8 +20,102 @@ export {
 
 export const CUSTOMER_REFRESH_TTL = 14 * 24 * 60 * 60; // 14 days
 export const STAFF_REFRESH_TTL = 7 * 24 * 60 * 60; // 7 days
+export const CUSTOMER_USED_REFRESH_TTL = 48 * 60 * 60; // 48 hours bounded reuse detection window
+export const STAFF_USED_REFRESH_TTL = 24 * 60 * 60; // 24 hours bounded reuse detection window
+export const MAX_CUSTOMER_SESSIONS = 10; // Cap concurrent active customer device sessions
+export const MAX_STAFF_SESSIONS = 5; // Cap concurrent active staff device sessions
 export const ACTIVE_CACHE_TTL = 300; // 5 minutes
 export const ROTATION_GRACE_TTL = 30; // 30 seconds
+export const REFRESH_LOCK_TTL_MS = 10_000; // 10 seconds safety TTL if a worker crashes mid-rotation
+const REFRESH_LOCK_WAIT_TIMEOUT_MS = 3_000; // Max wait for a concurrent request to observe rotation
+const REFRESH_LOCK_POLL_INTERVAL_MS = 50;
+
+const RELEASE_LOCK_LUA = `
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+else
+    return 0
+end
+`;
+
+const CONSUME_MATCHING_TOKEN_LUA = `
+local current = redis.call("get", KEYS[1])
+if not current or current ~= ARGV[1] then
+    return -1
+end
+local ttl = redis.call("ttl", KEYS[1])
+redis.call("del", KEYS[1])
+if ttl <= 0 then
+    return 1
+end
+return ttl
+`;
+
+/**
+ * Verifies a password-reset token hash in constant time and atomically consumes it
+ * via a Redis Lua compare-and-delete so concurrent submissions cannot race and
+ * wrong guesses can never delete a legitimate user's active reset token.
+ */
+export async function consumeMatchingResetToken(
+    key: string,
+    expectedHashedToken: string
+): Promise<{ consumed: boolean; remainingTtlSec: number }> {
+    const storedToken = await redisClient.get(key);
+    if (!storedToken || !timingSafeEqualStrings(storedToken, expectedHashedToken)) {
+        return { consumed: false, remainingTtlSec: 0 };
+    }
+
+    const ttlResult = Number(
+        await redisClient.eval(CONSUME_MATCHING_TOKEN_LUA, 1, key, expectedHashedToken)
+    );
+    if (ttlResult < 0) {
+        return { consumed: false, remainingTtlSec: 0 };
+    }
+    return { consumed: true, remainingTtlSec: ttlResult };
+}
+
+/**
+ * Acquires a short per-token-hash distributed claim lock before rotating a refresh token
+ * so concurrent tabs/requests cannot double-rotate the same refresh token into two families.
+ */
+export async function acquireRefreshRotationLock(lockKey: string): Promise<string | null> {
+    const lockToken = crypto.randomBytes(16).toString('hex');
+    const acquired = await redisClient.set(lockKey, lockToken, 'PX', REFRESH_LOCK_TTL_MS, 'NX');
+    return acquired === 'OK' ? lockToken : null;
+}
+
+/**
+ * Releases a refresh rotation claim lock only if still owned by the caller.
+ */
+export async function releaseRefreshRotationLock(lockKey: string, lockToken: string): Promise<void> {
+    try {
+        await redisClient.eval(RELEASE_LOCK_LUA, 1, lockKey, lockToken);
+    } catch {
+        // Lock will self-expire after REFRESH_LOCK_TTL_MS
+    }
+}
+
+/**
+ * Waits briefly for the lock holder to finish rotating and populate `rotatedKey`.
+ */
+export async function waitForConcurrentRefreshRotation(
+    rotatedKey: string,
+    lockKey: string
+): Promise<{ cachedRotation: string | null; lockReleased: boolean }> {
+    const deadline = Date.now() + REFRESH_LOCK_WAIT_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, REFRESH_LOCK_POLL_INTERVAL_MS));
+        const [cachedRotation, activeLock] = await redisClient.mget(rotatedKey, lockKey);
+        if (cachedRotation) {
+            return { cachedRotation, lockReleased: activeLock === null };
+        }
+        if (activeLock === null) {
+            return { cachedRotation: null, lockReleased: true };
+        }
+    }
+    const [cachedRotation, activeLock] = await redisClient.mget(rotatedKey, lockKey);
+    return { cachedRotation, lockReleased: activeLock === null };
+}
 
 /**
  * Only non-browser / mobile / API clients that explicitly request body token transport
@@ -111,6 +206,79 @@ function safeParseJson<T>(raw: string | null): T | null {
     }
 }
 
+/**
+ * Prunes expired refresh hashes from `*_sessions:{userId}` and evicts the oldest
+ * live sessions if registering a new session would exceed `maxSessions`.
+ */
+async function pruneAndCapUserSessions(
+    prefix: 'customer' | 'staff',
+    userId: string,
+    maxSessions: number
+): Promise<void> {
+    const sessionsKey = `${prefix}_sessions:${userId}`;
+    const existingHashes = await redisClient.smembers(sessionsKey);
+    if (existingHashes.length === 0) return;
+
+    const inspectPipeline = redisClient.pipeline();
+    for (const hash of existingHashes) {
+        inspectPipeline.ttl(`${prefix}_refresh:${hash}`);
+        inspectPipeline.get(`${prefix}_refresh_meta:${hash}`);
+    }
+    const inspectResults = await inspectPipeline.exec();
+    if (!inspectResults) return;
+
+    const deadHashes: string[] = [];
+    const liveSessions: Array<{ hash: string; ttl: number; meta: RefreshTokenMeta | null }> = [];
+
+    for (let i = 0; i < existingHashes.length; i++) {
+        const hash = existingHashes[i];
+        const ttl = Number(inspectResults[i * 2]?.[1] ?? -2);
+        const meta = safeParseJson<RefreshTokenMeta>(
+            (inspectResults[i * 2 + 1]?.[1] as string | null) ?? null
+        );
+        if (ttl <= 0) {
+            deadHashes.push(hash);
+        } else {
+            liveSessions.push({ hash, ttl, meta });
+        }
+    }
+
+    const cleanupPipeline = redisClient.pipeline();
+    let hasCleanupOps = false;
+
+    for (const deadHash of deadHashes) {
+        cleanupPipeline.srem(sessionsKey, deadHash);
+        cleanupPipeline.del(`${prefix}_refresh_meta:${deadHash}`);
+        hasCleanupOps = true;
+    }
+
+    // Reserve 1 slot for the new session being registered right now
+    const maxExistingAllowed = Math.max(0, maxSessions - 1);
+    if (liveSessions.length > maxExistingAllowed) {
+        // Evict oldest sessions first (lowest remaining TTL)
+        liveSessions.sort((a, b) => a.ttl - b.ttl);
+        const evictCount = liveSessions.length - maxExistingAllowed;
+        for (let i = 0; i < evictCount; i++) {
+            const victim = liveSessions[i];
+            cleanupPipeline.del(`${prefix}_refresh:${victim.hash}`);
+            cleanupPipeline.del(`${prefix}_refresh_meta:${victim.hash}`);
+            cleanupPipeline.del(`${prefix}_rotated:${victim.hash}`);
+            cleanupPipeline.srem(sessionsKey, victim.hash);
+            if (victim.meta?.prevHash) {
+                cleanupPipeline.del(`${prefix}_rotated:${victim.meta.prevHash}`);
+            }
+            if (victim.meta?.familyId) {
+                cleanupPipeline.srem(`${prefix}_family:${victim.meta.familyId}`, victim.hash);
+            }
+            hasCleanupOps = true;
+        }
+    }
+
+    if (hasCleanupOps) {
+        await cleanupPipeline.exec();
+    }
+}
+
 // ============================================================================
 // CUSTOMER SESSION MANAGEMENT, GRACE PURGE & REUSE DETECTION
 // ============================================================================
@@ -119,6 +287,8 @@ export async function registerCustomerSession(
     customerId: string,
     hashedRefreshToken: string
 ): Promise<void> {
+    await pruneAndCapUserSessions('customer', customerId, MAX_CUSTOMER_SESSIONS);
+
     const familyId = crypto.randomUUID();
     const meta: RefreshTokenMeta = {
         userId: customerId,
@@ -165,7 +335,7 @@ export async function rotateCustomerSession(
     pipeline.srem(`customer_sessions:${customerId}`, oldHashedToken);
     pipeline.srem(`customer_family:${familyId}`, oldHashedToken);
     pipeline.set(`customer_rotated:${oldHashedToken}`, responsePayloadJson, 'EX', ROTATION_GRACE_TTL);
-    pipeline.set(`customer_used_refresh:${oldHashedToken}`, JSON.stringify(usedRecord), 'EX', CUSTOMER_REFRESH_TTL);
+    pipeline.set(`customer_used_refresh:${oldHashedToken}`, JSON.stringify(usedRecord), 'EX', CUSTOMER_USED_REFRESH_TTL);
     pipeline.set(`customer_refresh:${newHashedToken}`, customerId, 'EX', CUSTOMER_REFRESH_TTL);
     pipeline.set(`customer_refresh_meta:${newHashedToken}`, JSON.stringify(newMeta), 'EX', CUSTOMER_REFRESH_TTL);
     pipeline.sadd(`customer_family:${familyId}`, newHashedToken);
@@ -300,7 +470,7 @@ export async function blacklistCustomerAccessToken(token: string | undefined): P
         if (decoded?.type === 'customer' && decoded?.jti && typeof decoded?.exp === 'number') {
             const remainingSeconds = decoded.exp - Math.floor(Date.now() / 1000);
             if (remainingSeconds > 0) {
-                await redisClient.set(`customer_jwt_revoked:${decoded.jti}`, '1', 'EX', remainingSeconds);
+                await redisClient.set(`customer_jwt_revoked:${decoded.jti}`, '1', 'EX', remainingSeconds, 'NX');
             }
         }
     } catch {
@@ -318,6 +488,8 @@ export async function registerStaffSession(
     role: string,
     permissions: string[]
 ): Promise<void> {
+    await pruneAndCapUserSessions('staff', staffId, MAX_STAFF_SESSIONS);
+
     const familyId = crypto.randomUUID();
     const meta: RefreshTokenMeta = {
         userId: staffId,
@@ -368,7 +540,7 @@ export async function rotateStaffSession(
     pipeline.srem(`staff_sessions:${staffId}`, oldHashedToken);
     pipeline.srem(`staff_family:${familyId}`, oldHashedToken);
     pipeline.set(`staff_rotated:${oldHashedToken}`, responsePayloadJson, 'EX', ROTATION_GRACE_TTL);
-    pipeline.set(`staff_used_refresh:${oldHashedToken}`, JSON.stringify(usedRecord), 'EX', STAFF_REFRESH_TTL);
+    pipeline.set(`staff_used_refresh:${oldHashedToken}`, JSON.stringify(usedRecord), 'EX', STAFF_USED_REFRESH_TTL);
     pipeline.set(`staff_refresh:${newHashedToken}`, staffId, 'EX', STAFF_REFRESH_TTL);
     pipeline.set(`staff_refresh_meta:${newHashedToken}`, JSON.stringify(newMeta), 'EX', STAFF_REFRESH_TTL);
     pipeline.sadd(`staff_family:${familyId}`, newHashedToken);
@@ -498,19 +670,83 @@ export async function revokeAllStaffSessions(
     await pipeline.exec();
 }
 
-export async function blacklistStaffAccessToken(token: string | undefined): Promise<void> {
-    if (!token) return;
+/**
+ * Revokes every active staff session EXCEPT `keepRefreshHash` (the caller's current device)
+ * and sets `staff_revoked_before:{staffId}` so pre-MFA access JWTs on other devices are
+ * invalidated immediately. Callers should re-sign a fresh access cookie for the current device
+ * immediately afterward so the active browser session continues uninterrupted.
+ */
+export async function revokeOtherStaffSessions(
+    staffId: string,
+    keepRefreshHash: string | null
+): Promise<number> {
+    const sessionHashes = await redisClient.smembers(`staff_sessions:${staffId}`);
+    const hashesToRevoke = sessionHashes.filter((h) => !keepRefreshHash || h !== keepRefreshHash);
+
+    const metaRaws =
+        hashesToRevoke.length > 0
+            ? await redisClient.mget(...hashesToRevoke.map((h) => `staff_refresh_meta:${h}`))
+            : [];
+
+    const pipeline = redisClient.pipeline();
+
+    hashesToRevoke.forEach((hash, idx) => {
+        pipeline.del(`staff_refresh:${hash}`);
+        pipeline.del(`staff_refresh_meta:${hash}`);
+        pipeline.del(`staff_rotated:${hash}`);
+        pipeline.srem(`staff_sessions:${staffId}`, hash);
+        const meta = safeParseJson<RefreshTokenMeta>(metaRaws[idx] ?? null);
+        if (meta?.prevHash) {
+            pipeline.del(`staff_rotated:${meta.prevHash}`);
+        }
+        if (meta?.familyId) {
+            pipeline.srem(`staff_family:${meta.familyId}`, hash);
+        }
+    });
+
+    // Invalidate all pre-MFA access JWTs on other devices immediately
+    pipeline.set(`staff_revoked_before:${staffId}`, String(Date.now()), 'EX', ACCESS_TOKEN_MAX_TTL);
+    await pipeline.exec();
+
+    return hashesToRevoke.length;
+}
+
+export interface StaffBlacklistResult {
+    newlyRevoked: boolean;
+    staffId?: string;
+    email?: string | null;
+}
+
+export async function blacklistStaffAccessToken(
+    token: string | undefined
+): Promise<StaffBlacklistResult> {
+    if (!token) return { newlyRevoked: false };
     try {
         const decoded = verifyStaffAccessToken(token);
         if (decoded?.type === 'staff' && decoded?.jti && typeof decoded?.exp === 'number') {
+            const staffId = decoded.id || decoded.sub;
             const remainingSeconds = decoded.exp - Math.floor(Date.now() / 1000);
-            if (remainingSeconds > 0) {
-                await redisClient.set(`staff_jwt_revoked:${decoded.jti}`, '1', 'EX', remainingSeconds);
+            if (remainingSeconds > 0 && staffId) {
+                const revokedBefore = await redisClient.get(`staff_revoked_before:${staffId}`);
+                const setResult = await redisClient.set(
+                    `staff_jwt_revoked:${decoded.jti}`,
+                    '1',
+                    'EX',
+                    remainingSeconds,
+                    'NX'
+                );
+                const alreadyInvalidatedByCutoff = isTokenIssuedBeforeRevocation(decoded, revokedBefore);
+                return {
+                    newlyRevoked: setResult === 'OK' && !alreadyInvalidatedByCutoff,
+                    staffId,
+                    email: decoded.email ?? null,
+                };
             }
         }
     } catch {
         // Token already expired or invalid; no need to blacklist
     }
+    return { newlyRevoked: false };
 }
 
 export function setStaffAccessCookie(

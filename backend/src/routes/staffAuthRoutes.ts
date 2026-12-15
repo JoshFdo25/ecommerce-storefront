@@ -1,7 +1,12 @@
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { 
-    staffLogin, 
+    staffLogin,
+    staffVerifyMfaLogin,
+    getStaffMfaStatus,
+    setupStaffMfa,
+    enableStaffMfa,
+    disableStaffMfa,
     staffRefresh, 
     staffLogout, 
     acceptStaffInvite, 
@@ -13,7 +18,15 @@ import { validateRequest } from '../middleware/validate';
 import { requireStaffAuth } from '../middleware/staffAuth';
 import { verifyTurnstile } from '../middleware/turnstile';
 import { RedisRateLimitStore } from '../lib/rateLimitStore';
-import { LoginSchema, ForgotPasswordSchema, ResetPasswordSchema, AcceptInviteSchema } from '../schemas';
+import {
+    LoginSchema,
+    ForgotPasswordSchema,
+    ResetPasswordSchema,
+    AcceptInviteSchema,
+    StaffMfaVerifyLoginSchema,
+    StaffMfaEnableSchema,
+    StaffMfaDisableSchema,
+} from '../schemas';
 
 const router = Router();
 
@@ -63,12 +76,38 @@ const staffRefreshLimiter = rateLimit({
     store: new RedisRateLimitStore({ prefix: 'rl:staff:refresh:' }),
 });
 
+const staffMfaVerifyLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    message: { error: 'Too many failed two-factor verification attempts, please try again after 15 minutes' },
+    standardHeaders: true,
+    legacyHeaders: false,
+    skipSuccessfulRequests: true,
+    store: new RedisRateLimitStore({ prefix: 'rl:staff:mfa-verify:' }),
+});
+
+const staffMfaManageLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    message: { error: 'Too many two-factor management requests, please try again after 15 minutes' },
+    standardHeaders: true,
+    legacyHeaders: false,
+    store: new RedisRateLimitStore({ prefix: 'rl:staff:mfa-manage:' }),
+});
+
 router.post('/login', staffLoginLimiter, validateRequest(LoginSchema), verifyTurnstile, staffLogin);
+router.post('/login/mfa', staffMfaVerifyLimiter, validateRequest(StaffMfaVerifyLoginSchema), staffVerifyMfaLogin);
 router.post('/refresh', staffRefreshLimiter, staffRefresh);
 router.post('/logout', staffLogout);
 router.post('/accept-invite', staffAcceptInviteLimiter, validateRequest(AcceptInviteSchema), acceptStaffInvite);
 router.post('/forgot-password', staffForgotPasswordLimiter, validateRequest(ForgotPasswordSchema), verifyTurnstile, staffForgotPassword);
 router.post('/reset-password', staffResetPasswordLimiter, validateRequest(ResetPasswordSchema), staffResetPassword);
 router.get('/me', requireStaffAuth(), getStaffProfile);
+
+// Staff TOTP Two-Factor Authentication management
+router.get('/mfa/status', requireStaffAuth(), getStaffMfaStatus);
+router.post('/mfa/setup', staffMfaManageLimiter, requireStaffAuth(), setupStaffMfa);
+router.post('/mfa/enable', staffMfaManageLimiter, requireStaffAuth(), validateRequest(StaffMfaEnableSchema), enableStaffMfa);
+router.post('/mfa/disable', staffMfaManageLimiter, requireStaffAuth(), validateRequest(StaffMfaDisableSchema), disableStaffMfa);
 
 export default router;

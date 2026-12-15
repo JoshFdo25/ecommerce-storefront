@@ -20,7 +20,8 @@ import { toast } from 'sonner';
 import { useRouter } from 'next/navigation';
 import Image from 'next/image';
 
-const stripePromise = loadStripe(process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY || 'pk_test_TYooMQauvdEDq54NiTphI7jx');
+const stripePublishableKey = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY?.trim();
+const stripePromise = stripePublishableKey ? loadStripe(stripePublishableKey) : null;
 
 const shippingSchema = z.object({
   email: z.string().email('Invalid email address'),
@@ -375,6 +376,10 @@ export default function CheckoutPage() {
                   Continue to Payment
                 </Button>
               </form>
+            </div>
+          ) : !stripePromise ? (
+            <div className="bg-white p-8 rounded-2xl shadow-sm border text-sm text-destructive">
+              Payment gateway is not configured. Please contact store support.
             </div>
           ) : (
             <div className="bg-white p-8 rounded-2xl shadow-sm border">

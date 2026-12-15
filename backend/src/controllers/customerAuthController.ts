@@ -3,11 +3,15 @@ import bcrypt from 'bcrypt';
 import crypto from 'crypto';
 import { db } from '../db';
 import { customers, customerProfiles } from '../db/schema';
-import { eq, sql } from 'drizzle-orm';
+import { eq, sql, and } from 'drizzle-orm';
 import { redisClient } from '../lib/redis';
-import { sendEmail } from '../lib/email';
+import { sendEmail, EmailDeliveryError } from '../lib/email';
 import { migrateGuestCartToCustomer } from '../lib/cart';
-import { timingSafeEqualStrings, DUMMY_BCRYPT_HASH } from '../lib/crypto';
+import {
+    timingSafeEqualStrings,
+    DUMMY_BCRYPT_HASH,
+    enforceMinimumResponseTime,
+} from '../lib/crypto';
 import { executeCustomerRefreshRotation } from '../lib/customerRefresh';
 import {
     signCustomerAccessToken,
@@ -21,6 +25,7 @@ import {
     blacklistCustomerAccessToken,
     revokeStaffRefreshToken,
     blacklistStaffAccessToken,
+    consumeMatchingResetToken,
 } from '../lib/sessions';
 
 const generateCustomerTokens = (customer: { id: string; email: string }) => {
@@ -80,14 +85,24 @@ export const register = async (req: Request, res: Response) => {
         pipeline.del(`pending_customer_attempts:${email}`);
         await pipeline.exec();
 
-        await sendEmail({
-            to: email,
-            subject: 'Verify your Acme Store account',
-            html: `<h2>Welcome to Acme Store!</h2><p>Your verification code is: <strong>${otp}</strong></p><p>This code expires in 15 minutes.</p>`
-        });
+        try {
+            await sendEmail({
+                to: email,
+                subject: 'Verify your Acme Store account',
+                html: `<h2>Welcome to Acme Store!</h2><p>Your verification code is: <strong>${otp}</strong></p><p>This code expires in 15 minutes.</p>`
+            });
+        } catch (emailErr) {
+            await redisClient.del(`pending_customer:${email}`, `pending_customer_attempts:${email}`).catch(() => {});
+            throw emailErr;
+        }
 
         return res.status(200).json({ message: 'OTP sent to email' });
     } catch (error) {
+        if (error instanceof EmailDeliveryError) {
+            return res.status(503).json({
+                error: 'Unable to send verification email right now. Please try again shortly.'
+            });
+        }
         console.error('Customer Registration Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
@@ -95,14 +110,16 @@ export const register = async (req: Request, res: Response) => {
 
 export const verifyEmail = async (req: Request, res: Response) => {
     const email = String(req.body.email).trim().toLowerCase();
+    const pendingKey = `pending_customer:${email}`;
     const lockKey = `pending_customer_lock:${email}`;
     let lockAcquired = false;
     let consumedPendingStr: string | null = null;
+    let remainingPendingTtl = 900;
 
     try {
         const { otp, guestSessionId, paymentIntentId } = req.body;
 
-        const pendingStr = await redisClient.get(`pending_customer:${email}`);
+        const pendingStr = await redisClient.get(pendingKey);
         if (!pendingStr) {
             return res.status(400).json({ error: 'OTP expired or invalid' });
         }
@@ -116,7 +133,7 @@ export const verifyEmail = async (req: Request, res: Response) => {
                 await redisClient.expire(attemptsKey, 900);
             }
             if (attempts >= MAX_OTP_ATTEMPTS) {
-                await redisClient.del(`pending_customer:${email}`, attemptsKey);
+                await redisClient.del(pendingKey, attemptsKey);
                 return res.status(429).json({
                     error: 'Too many invalid verification attempts. Please request a new verification code.'
                 });
@@ -128,14 +145,19 @@ export const verifyEmail = async (req: Request, res: Response) => {
         }
 
         // Prevent TOCTOU duplicate creation on concurrent double-clicks:
-        // Acquire a short NX claim lock, then atomically consume pending_customer:{email} via GETDEL.
+        // Acquire a short NX claim lock, capture remaining TTL, then atomically consume via GETDEL.
         const lockResult = await redisClient.set(lockKey, '1', 'EX', 30, 'NX');
         if (lockResult !== 'OK') {
             return res.status(409).json({ error: 'Verification is already in progress. Please wait a moment.' });
         }
         lockAcquired = true;
 
-        consumedPendingStr = await redisClient.getdel(`pending_customer:${email}`);
+        const ttl = await redisClient.ttl(pendingKey);
+        if (ttl > 0) {
+            remainingPendingTtl = ttl;
+        }
+
+        consumedPendingStr = await redisClient.getdel(pendingKey);
         if (!consumedPendingStr) {
             return res.status(400).json({ error: 'OTP expired or invalid' });
         }
@@ -204,9 +226,9 @@ export const verifyEmail = async (req: Request, res: Response) => {
             await redisClient.del(`pending_customer_attempts:${email}`).catch(() => {});
             return res.status(409).json({ error: 'Email already in use' });
         }
-        // Restore pending OTP on transient DB/infra failure so the user can retry
+        // Restore pending OTP preserving its remaining TTL on transient DB/infra failure
         if (consumedPendingStr) {
-            await redisClient.set(`pending_customer:${email}`, consumedPendingStr, 'EX', 900).catch(() => {});
+            await redisClient.set(pendingKey, consumedPendingStr, 'EX', Math.max(1, remainingPendingTtl)).catch(() => {});
         }
         console.error('Customer Verify Email Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
@@ -315,6 +337,7 @@ export const refresh = async (req: Request, res: Response) => {
 };
 
 export const forgotPassword = async (req: Request, res: Response) => {
+    const startedAt = Date.now();
     try {
         const email = String(req.body.email).trim().toLowerCase();
         const [customer] = await db
@@ -332,47 +355,76 @@ export const forgotPassword = async (req: Request, res: Response) => {
             const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
             const resetLink = `${frontendUrl}/reset-password?token=${token}&email=${encodeURIComponent(email)}`;
 
-            await sendEmail({
-                to: email,
-                subject: 'Customer Password Reset Request',
-                html: `<p>Click <a href="${resetLink}">here</a> to reset your password. This link expires in 15 minutes.</p>`
-            });
+            try {
+                await sendEmail({
+                    to: email,
+                    subject: 'Customer Password Reset Request',
+                    html: `<p>Click <a href="${resetLink}">here</a> to reset your password. This link expires in 15 minutes.</p>`
+                });
+            } catch (emailErr) {
+                await redisClient.del(`customer_reset:${email}`).catch(() => {});
+                throw emailErr;
+            }
         }
 
+        await enforceMinimumResponseTime(startedAt);
         return res.json({ message: 'If an account with that email exists, we sent a password reset link.' });
     } catch (error) {
+        if (error instanceof EmailDeliveryError) {
+            return res.status(503).json({
+                error: 'Unable to send password reset email right now. Please try again shortly.'
+            });
+        }
         console.error('Customer Forgot Password Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
 };
 
 export const resetPassword = async (req: Request, res: Response) => {
-    try {
-        const { token, newPassword } = req.body;
-        const email = String(req.body.email).trim().toLowerCase();
-        const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
-        const storedToken = await redisClient.get(`customer_reset:${email}`);
+    const email = String(req.body.email).trim().toLowerCase();
+    const resetKey = `customer_reset:${email}`;
+    const hashedToken = crypto.createHash('sha256').update(req.body.token).digest('hex');
+    let consumedTtlSec = 0;
 
-        if (!storedToken || !timingSafeEqualStrings(storedToken, hashedToken)) {
+    try {
+        const { newPassword } = req.body;
+
+        const { consumed, remainingTtlSec } = await consumeMatchingResetToken(resetKey, hashedToken);
+        if (!consumed) {
             return res.status(400).json({ error: 'Invalid or expired reset token' });
         }
+        consumedTtlSec = remainingTtlSec;
 
         const newPasswordHash = await bcrypt.hash(newPassword, 12);
         const [updatedCustomer] = await db
             .update(customers)
-            .set({ passwordHash: newPasswordHash })
-            .where(eq(customers.email, email))
+            .set({ passwordHash: newPasswordHash, updatedAt: new Date() })
+            .where(
+                and(
+                    eq(customers.email, email),
+                    eq(customers.isActive, true),
+                    eq(customers.isDeleted, false)
+                )
+            )
             .returning({ id: customers.id });
 
-        await redisClient.del(`customer_reset:${email}`);
+        // Token was legitimately evaluated against DB — do not restore on post-check failure
+        consumedTtlSec = 0;
+
+        if (!updatedCustomer?.id) {
+            return res.status(400).json({ error: 'Invalid or expired reset token' });
+        }
 
         // Immediately revoke all existing customer refresh & access tokens across all devices
-        if (updatedCustomer?.id) {
-            await revokeAllCustomerSessions(updatedCustomer.id, false);
-        }
+        await revokeAllCustomerSessions(updatedCustomer.id, false);
+        clearCustomerCookies(res);
 
         return res.json({ message: 'Password has been reset successfully.' });
     } catch (error) {
+        // Restore reset token only if a transient infrastructure error occurred before DB commit
+        if (consumedTtlSec > 0) {
+            await redisClient.set(resetKey, hashedToken, 'EX', consumedTtlSec).catch(() => {});
+        }
         console.error('Customer Reset Password Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }

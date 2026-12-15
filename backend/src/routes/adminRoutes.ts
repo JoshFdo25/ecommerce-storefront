@@ -13,6 +13,7 @@ import {
     getMembers,
     updateMember,
     deleteMember,
+    resetMemberMfa,
     getAuditLogs
 } from '../controllers/adminController';
 
@@ -36,6 +37,7 @@ router.delete('/customers/:id', requireStaffAuth(['admin']), deleteCustomer);
 router.post('/invites', requireStaffAuth(['admin']), validateRequest(CreateInviteSchema), createInvite);
 router.get('/members', requireStaffAuth(['admin']), getMembers);
 router.put('/members/:id', requireStaffAuth(['admin']), validateRequest(UpdateMemberSchema), updateMember);
+router.delete('/members/:id/mfa', requireStaffAuth(['admin']), resetMemberMfa);
 router.delete('/members/:id', requireStaffAuth(['admin']), deleteMember);
 
 // Administrative Audit Trail (Admin only)

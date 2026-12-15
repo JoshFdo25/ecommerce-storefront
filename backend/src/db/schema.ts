@@ -21,6 +21,10 @@ export const staffUsers = pgTable('staff_users', {
     lastName: varchar('last_name', { length: 100 }),
     avatarUrl: varchar('avatar_url', { length: 255 }),
     isActive: boolean('is_active').default(true).notNull(),
+    totpEnabled: boolean('totp_enabled').default(false).notNull(),
+    totpSecretEncrypted: text('totp_secret_encrypted'),
+    totpRecoveryCodes: jsonb('totp_recovery_codes').$type<string[]>().default([]).notNull(),
+    totpEnabledAt: timestamp('totp_enabled_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
