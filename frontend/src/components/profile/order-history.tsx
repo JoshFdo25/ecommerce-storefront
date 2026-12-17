@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { apiClient } from '@/lib/api';
 import { formatCurrency } from '@/lib/utils';
 import { toast } from 'sonner';
@@ -13,7 +13,8 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
-import { ChevronDown, ChevronUp } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { ChevronDown, ChevronUp, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
 import Image from 'next/image';
@@ -31,7 +32,10 @@ interface OrderItem {
 interface Order {
   id: string;
   totalAmount: number;
+  refundedAmount?: number;
+  currency?: string;
   status: 'pending' | 'processing' | 'shipped' | 'delivered' | 'cancelled';
+  paymentStatus?: string;
   createdAt: string;
   shippingAddress: any;
   items: OrderItem[];
@@ -40,29 +44,55 @@ interface Order {
 export function OrderHistory() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
   const [expandedOrderId, setExpandedOrderId] = useState<string | null>(null);
 
-  useEffect(() => {
-    const fetchOrders = async () => {
-      try {
-        // Backend hasn't completely populated items yet, but we have the endpoint
-        const response = await apiClient.get('/profile/orders');
+  const fetchOrders = useCallback(async () => {
+    setIsLoading(true);
+    try {
+      const response = await apiClient.get('/profile/orders', {
+        params: { page, limit: 10 },
+      });
+      if (Array.isArray(response.data)) {
         setOrders(response.data);
-      } catch (error) {
-        console.error('Failed to fetch orders', error);
-        toast.error('Failed to load order history');
-      } finally {
-        setIsLoading(false);
+        setTotalPages(1);
+      } else {
+        setOrders(response.data.orders || []);
+        setTotalPages(response.data.totalPages || 1);
       }
-    };
+    } catch (error) {
+      console.error('Failed to fetch orders', error);
+      toast.error('Failed to load order history');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [page]);
+
+  useEffect(() => {
     fetchOrders();
-  }, []);
+  }, [fetchOrders]);
 
   const toggleExpand = (orderId: string) => {
-    setExpandedOrderId(prev => prev === orderId ? null : orderId);
+    setExpandedOrderId((prev) => (prev === orderId ? null : orderId));
   };
 
-  const getStatusBadge = (status: string) => {
+  const getStatusBadge = (status: string, paymentStatus?: string) => {
+    if (paymentStatus === 'disputed') {
+      return <Badge variant="destructive">Disputed</Badge>;
+    }
+    if (paymentStatus === 'refund_required') {
+      return <Badge variant="destructive">Refund Pending</Badge>;
+    }
+    if (paymentStatus === 'refunded') {
+      return <Badge variant="secondary">Refunded</Badge>;
+    }
+    if (paymentStatus === 'partially_refunded') {
+      return <Badge className="bg-amber-600 text-white">Partially Refunded</Badge>;
+    }
+    if (paymentStatus === 'processing') {
+      return <Badge className="bg-blue-600 text-white">Payment Processing</Badge>;
+    }
     switch (status) {
       case 'pending': return <Badge variant="secondary">Pending</Badge>;
       case 'processing': return <Badge variant="default" className="bg-blue-500">Processing</Badge>;
@@ -107,7 +137,7 @@ export function OrderHistory() {
       <Card>
         <CardHeader>
           <CardTitle>Order History</CardTitle>
-          <CardDescription>You haven't placed any orders yet.</CardDescription>
+          <CardDescription>You haven&apos;t placed any orders yet.</CardDescription>
         </CardHeader>
       </Card>
     );
@@ -115,7 +145,9 @@ export function OrderHistory() {
 
   const renderOrderDetails = (order: Order) => (
     <div className="p-4 md:pl-8 md:border-l-4 md:border-l-primary bg-muted/30 md:bg-transparent">
-      <h4 className="font-semibold text-sm mb-3">Order Items</h4>
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h4 className="font-semibold text-sm">Order Items</h4>
+      </div>
       <div className="space-y-3">
         {order.items.length > 0 ? order.items.map((item) => (
           <div key={item.id} className="flex justify-between items-center text-sm">
@@ -135,22 +167,31 @@ export function OrderHistory() {
               </div>
               <div>
                 <p className="font-medium">{item.productNameAtPurchase}</p>
-                <p className="text-muted-foreground text-xs">Qty: {item.quantity} × {formatCurrency(item.priceAtPurchase)}</p>
+                <p className="text-muted-foreground text-xs">Qty: {item.quantity} &times; {formatCurrency(item.priceAtPurchase, order.currency)}</p>
               </div>
             </div>
             <div className="font-semibold">
-              {formatCurrency(item.priceAtPurchase * item.quantity)}
+              {formatCurrency(item.priceAtPurchase * item.quantity, order.currency)}
             </div>
           </div>
         )) : (
           <p className="text-sm text-muted-foreground">No items found for this order.</p>
         )}
       </div>
-      <div className="mt-4 pt-4 border-t text-sm">
-        <span className="font-medium">Shipping Address: </span>
-        <span className="text-muted-foreground">
-          {order.shippingAddress?.addressLine1}, {order.shippingAddress?.city}
-        </span>
+      <div className="mt-4 pt-4 border-t text-sm flex flex-wrap justify-between gap-2">
+        <div>
+          <span className="font-medium">Shipping Address: </span>
+          <span className="text-muted-foreground">
+            {order.shippingAddress?.addressLine1}
+            {order.shippingAddress?.addressLine2 ? `, ${order.shippingAddress.addressLine2}` : ''}, {order.shippingAddress?.city}
+            {order.shippingAddress?.country ? ` (${order.shippingAddress.country})` : ''}
+          </span>
+        </div>
+        {Number(order.refundedAmount || 0) > 0 && (
+          <div className="text-xs text-muted-foreground">
+            Refunded: <strong>{formatCurrency(Number(order.refundedAmount), order.currency)}</strong>
+          </div>
+        )}
       </div>
     </div>
   );
@@ -159,9 +200,9 @@ export function OrderHistory() {
     <Card>
       <CardHeader>
         <CardTitle>Order History</CardTitle>
-        <CardDescription>View your recent orders and their status.</CardDescription>
+        <CardDescription>View your recent orders, payment status, and shipping details.</CardDescription>
       </CardHeader>
-      <CardContent>
+      <CardContent className="space-y-4">
         {/* Desktop View */}
         <div className="hidden md:block rounded-md border">
           <Table>
@@ -181,10 +222,10 @@ export function OrderHistory() {
                     className="cursor-pointer hover:bg-muted/50 transition-colors"
                     onClick={() => toggleExpand(order.id)}
                   >
-                    <TableCell className="font-medium text-xs">{order.id.split('-')[0]}...</TableCell>
+                    <TableCell className="font-medium text-xs font-mono">{order.id.split('-')[0]}...</TableCell>
                     <TableCell>{new Date(order.createdAt).toLocaleDateString()}</TableCell>
-                    <TableCell>{formatCurrency(order.totalAmount)}</TableCell>
-                    <TableCell>{getStatusBadge(order.status)}</TableCell>
+                    <TableCell>{formatCurrency(order.totalAmount, order.currency)}</TableCell>
+                    <TableCell>{getStatusBadge(order.status, order.paymentStatus)}</TableCell>
                     <TableCell>
                       {expandedOrderId === order.id ? (
                         <ChevronUp className="h-4 w-4 text-muted-foreground" />
@@ -220,19 +261,19 @@ export function OrderHistory() {
         <div className="md:hidden space-y-4">
           {orders.map((order) => (
             <div key={`mobile-${order.id}`} className="border rounded-lg overflow-hidden bg-card">
-              <div 
+              <div
                 className="p-4 cursor-pointer hover:bg-muted/50 transition-colors"
                 onClick={() => toggleExpand(order.id)}
               >
                 <div className="flex justify-between items-start mb-2">
                   <div>
-                    <p className="font-medium text-sm">Order #{order.id.split('-')[0]}</p>
+                    <p className="font-medium text-sm font-mono">Order #{order.id.split('-')[0]}</p>
                     <p className="text-xs text-muted-foreground">{new Date(order.createdAt).toLocaleDateString()}</p>
                   </div>
-                  {getStatusBadge(order.status)}
+                  {getStatusBadge(order.status, order.paymentStatus)}
                 </div>
                 <div className="flex justify-between items-center mt-4">
-                  <p className="font-semibold">{formatCurrency(order.totalAmount)}</p>
+                  <p className="font-semibold">{formatCurrency(order.totalAmount, order.currency)}</p>
                   {expandedOrderId === order.id ? (
                     <ChevronUp className="h-4 w-4 text-muted-foreground" />
                   ) : (
@@ -240,7 +281,7 @@ export function OrderHistory() {
                   )}
                 </div>
               </div>
-              
+
               <AnimatePresence initial={false}>
                 {expandedOrderId === order.id && (
                   <motion.div
@@ -257,6 +298,34 @@ export function OrderHistory() {
             </div>
           ))}
         </div>
+
+        {totalPages > 1 && (
+          <div className="flex items-center justify-between pt-2">
+            <span className="text-xs text-muted-foreground">
+              Page {page} of {totalPages}
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+              >
+                <ChevronLeft className="w-4 h-4 mr-1" />
+                Previous
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              >
+                Next
+                <ChevronRight className="w-4 h-4 ml-1" />
+              </Button>
+            </div>
+          </div>
+        )}
       </CardContent>
     </Card>
   );

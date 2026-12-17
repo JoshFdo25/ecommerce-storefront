@@ -33,6 +33,7 @@ export const customers = pgTable('customers', {
     id: uuid('id').primaryKey().defaultRandom(),
     email: varchar('email', { length: 255 }).unique().notNull(),
     passwordHash: varchar('password_hash', { length: 255 }).notNull(),
+    stripeCustomerId: varchar('stripe_customer_id', { length: 255 }).unique(),
     isActive: boolean('is_active').default(true).notNull(),
     isDeleted: boolean('is_deleted').default(false).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -67,7 +68,7 @@ export const products = pgTable('products', {
     slug: varchar('slug', { length: 255 }).unique().notNull(),
     description: text('description'),
     price: bigint('price', { mode: 'number' }).notNull(), // Minor units (cents), must be >= 0
-    stockQuantity: integer('stock_quantity').default(0), // Must be >= 0
+    stockQuantity: integer('stock_quantity').default(0).notNull(), // Must be >= 0
     maxPerOrder: integer('max_per_order'),
     attributes: jsonb('attributes'),
     images: jsonb('images'),
@@ -98,12 +99,20 @@ export const orders = pgTable('orders', {
     id: uuid('id').primaryKey().defaultRandom(),
     customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'set null' }),
     stripePaymentIntentId: varchar('stripe_payment_intent_id', { length: 255 }).unique(),
+    stripeChargeId: varchar('stripe_charge_id', { length: 255 }),
     status: orderStatusEnum('status').default('pending').notNull(),
+    paymentStatus: varchar('payment_status', { length: 32 }).default('unpaid').notNull(),
+    currency: varchar('currency', { length: 10 }).default('usd').notNull(),
     totalAmount: bigint('total_amount', { mode: 'number' }).notNull(), // Must be >= 0
+    refundedAmount: bigint('refunded_amount', { mode: 'number' }).default(0).notNull(),
     shippingAddress: jsonb('shipping_address').notNull(),
+    paidAt: timestamp('paid_at', { withTimezone: true }),
+    cancelledAt: timestamp('cancelled_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
     customerIdIdx: index('idx_orders_customer_id').on(t.customerId),
+    paymentStatusIdx: index('idx_orders_payment_status').on(t.paymentStatus),
 }));
 
 export const orderItems = pgTable('order_items', {
@@ -128,6 +137,7 @@ export const stripeEvents = pgTable('stripe_events', {
 
 export const inventoryReservations = pgTable('inventory_reservations', {
     id: uuid('id').primaryKey().defaultRandom(),
+    orderId: uuid('order_id').references(() => orders.id, { onDelete: 'cascade' }).notNull(),
     customerId: uuid('customer_id').references(() => customers.id, { onDelete: 'set null' }),
     productId: uuid('product_id').references(() => products.id).notNull(),
     quantity: integer('quantity').notNull(), // Must be > 0
@@ -135,6 +145,7 @@ export const inventoryReservations = pgTable('inventory_reservations', {
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
+    orderIdIdx: index('idx_inventory_reservations_order_id').on(t.orderId),
     customerIdIdx: index('idx_inventory_reservations_customer_id').on(t.customerId),
     productIdIdx: index('idx_inventory_reservations_product_id').on(t.productId),
 }));
@@ -221,6 +232,7 @@ export const ordersRelations = relations(orders, ({ one, many }) => ({
         references: [customers.id]
     }),
     items: many(orderItems),
+    reservations: many(inventoryReservations),
 }));
 
 export const orderItemsRelations = relations(orderItems, ({ one }) => ({
@@ -235,6 +247,10 @@ export const orderItemsRelations = relations(orderItems, ({ one }) => ({
 }));
 
 export const inventoryReservationsRelations = relations(inventoryReservations, ({ one }) => ({
+    order: one(orders, {
+        fields: [inventoryReservations.orderId],
+        references: [orders.id]
+    }),
     customer: one(customers, {
         fields: [inventoryReservations.customerId],
         references: [customers.id]

@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { apiClient } from '@/lib/api';
+import { formatCurrency } from '@/lib/utils';
 import { useStaffAuthStore, hasPermission } from '@/store/staffAuth';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { DollarSign, ShoppingBag, Package, ShoppingCart, ArrowRight } from 'lucide-react';
@@ -11,7 +12,11 @@ import Link from 'next/link';
 
 export default function StaffOverview() {
     const { staff } = useStaffAuthStore();
-    const [analytics, setAnalytics] = useState<{ totalOrders: number; totalRevenue: number } | null>(null);
+    const [analytics, setAnalytics] = useState<{
+        totalOrders: number;
+        totalRevenue: number;
+        currency?: string;
+    } | null>(null);
     const [loading, setLoading] = useState(true);
 
     const canReadAnalytics = staff?.role === 'admin' || hasPermission(staff, 'analytics:read');
@@ -37,10 +42,6 @@ export default function StaffOverview() {
         fetchAnalytics();
     }, [canReadAnalytics]);
 
-    const formatCurrency = (cents: number) => {
-        return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(cents / 100);
-    };
-
     return (
         <div className="space-y-6">
             <div>
@@ -63,9 +64,11 @@ export default function StaffOverview() {
                             {loading ? (
                                 <Skeleton className="h-8 w-24" />
                             ) : (
-                                <div className="text-2xl font-bold">{formatCurrency(analytics?.totalRevenue || 0)}</div>
+                                <div className="text-2xl font-bold">
+                                    {formatCurrency(analytics?.totalRevenue || 0, analytics?.currency)}
+                                </div>
                             )}
-                            <p className="text-xs text-muted-foreground">All time gross revenue</p>
+                            <p className="text-xs text-muted-foreground">All time net revenue (paid orders)</p>
                         </CardContent>
                     </Card>
 

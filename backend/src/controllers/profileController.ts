@@ -1,7 +1,8 @@
 import { Request, Response } from 'express';
 import { customers, customerProfiles, orders, orderItems, products } from '../db/schema';
-import { eq, desc, inArray } from 'drizzle-orm';
+import { eq, desc, inArray, sql, and, or, isNotNull } from 'drizzle-orm';
 import { withCustomerTransaction } from '../db/utils';
+import { PLACED_ORDER_PAYMENT_STATUSES } from '../lib/stripe';
 import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
 
@@ -11,7 +12,7 @@ const supabase = createClient(supabaseUrl, supabaseKey);
 
 export const uploadAvatar = async (req: Request, res: Response): Promise<void> => {
   try {
-    const customerId = req.customer?.id || req.user?.id;
+    const customerId = req.customer?.id;
     if (!customerId) {
       res.status(401).json({ error: 'Customer unauthorized' });
       return;
@@ -77,7 +78,7 @@ export const uploadAvatar = async (req: Request, res: Response): Promise<void> =
 
 export const getProfile = async (req: Request, res: Response): Promise<void> => {
   try {
-    const customerId = req.customer?.id || req.user?.id;
+    const customerId = req.customer?.id;
     if (!customerId) {
       res.status(401).json({ error: 'Customer unauthorized' });
       return;
@@ -112,7 +113,7 @@ export const getProfile = async (req: Request, res: Response): Promise<void> => 
 
 export const updateProfile = async (req: Request, res: Response): Promise<void> => {
   try {
-    const customerId = req.customer?.id || req.user?.id;
+    const customerId = req.customer?.id;
     if (!customerId) {
       res.status(401).json({ error: 'Customer unauthorized' });
       return;
@@ -143,20 +144,43 @@ export const updateProfile = async (req: Request, res: Response): Promise<void> 
 
 export const getOrders = async (req: Request, res: Response): Promise<void> => {
   try {
-    const customerId = req.customer?.id || req.user?.id;
+    const customerId = req.customer?.id;
     if (!customerId) {
       res.status(401).json({ error: 'Customer unauthorized' });
       return;
     }
 
-    const enrichedOrders = await withCustomerTransaction(customerId, async (tx) => {
+    const hasPaginationParams = req.query.page !== undefined || req.query.limit !== undefined;
+    const rawPage = Number(req.query.page ?? 1);
+    const rawLimit = Number(req.query.limit ?? 10);
+    const page = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
+    const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.floor(rawLimit))) : 10;
+    const offset = (page - 1) * limit;
+
+    const { enrichedOrders, total } = await withCustomerTransaction(customerId, async (tx) => {
+      // Only show orders where payment was actually submitted/completed (hiding unpaid/abandoned checkout drafts)
+      const visibleOrdersWhere = and(
+        eq(orders.customerId, customerId),
+        or(
+          inArray(orders.paymentStatus, [...PLACED_ORDER_PAYMENT_STATUSES]),
+          isNotNull(orders.paidAt)
+        )
+      );
+
+      const [countRes] = await tx
+        .select({ count: sql<number>`cast(count(*) as integer)` })
+        .from(orders)
+        .where(visibleOrdersWhere);
+
       const customerOrders = await tx.select()
         .from(orders)
-        .where(eq(orders.customerId, customerId))
-        .orderBy(desc(orders.createdAt));
+        .where(visibleOrdersWhere)
+        .orderBy(desc(orders.createdAt))
+        .limit(hasPaginationParams ? limit : 50)
+        .offset(hasPaginationParams ? offset : 0);
 
       if (customerOrders.length === 0) {
-        return [];
+        return { enrichedOrders: [], total: countRes?.count || 0 };
       }
 
       const orderIds = customerOrders.map((o: any) => o.id);
@@ -181,11 +205,25 @@ export const getOrders = async (req: Request, res: Response): Promise<void> => {
         itemsByOrderId.set(orderId, list);
       }
 
-      return customerOrders.map((order: any) => ({
-        ...order,
-        items: itemsByOrderId.get(order.id) || [],
-      }));
+      return {
+        enrichedOrders: customerOrders.map((order: any) => ({
+          ...order,
+          items: itemsByOrderId.get(order.id) || [],
+        })),
+        total: countRes?.count || 0,
+      };
     });
+
+    if (hasPaginationParams) {
+      res.json({
+        orders: enrichedOrders,
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      });
+      return;
+    }
 
     res.json(enrichedOrders);
   } catch (error) {

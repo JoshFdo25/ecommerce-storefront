@@ -7,6 +7,7 @@ import {
     getAnalytics, 
     getOrders, 
     updateOrderStatus, 
+    refundOrder,
     getCustomers, 
     deleteCustomer, 
     createInvite,
@@ -28,6 +29,7 @@ router.get('/analytics', requireStaffPermission('analytics:read'), getAnalytics)
 // Orders
 router.get('/orders', requireStaffPermission('orders:read'), getOrders);
 router.put('/orders/:id/status', requireStaffPermission('orders:write'), updateOrderStatus);
+router.post('/orders/:id/refund', requireStaffPermission('orders:write'), refundOrder);
 
 // Customers
 router.get('/customers', requireStaffPermission('customers:read'), getCustomers);

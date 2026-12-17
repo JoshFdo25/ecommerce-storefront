@@ -1,6 +1,9 @@
 import { z } from 'zod';
 
 const NormalizedEmailSchema = z.string().trim().toLowerCase().email('Invalid email format');
+const PaymentIntentIdSchema = z
+    .string()
+    .regex(/^pi_[A-Za-z0-9_]+$/, 'Invalid payment intent identifier');
 
 export const RegisterSchema = z.object({
     email: NormalizedEmailSchema,
@@ -21,7 +24,7 @@ export const LoginSchema = z.object({
     password: z.string(),
     guestSessionId: z.string().optional(),
     cfToken: z.string().optional(),
-    paymentIntentId: z.string().optional()
+    paymentIntentId: PaymentIntentIdSchema.optional()
 }).strict();
 
 export const ForgotPasswordSchema = z.object({
@@ -33,7 +36,7 @@ export const VerifyEmailSchema = z.object({
     email: NormalizedEmailSchema,
     otp: z.string().length(6),
     guestSessionId: z.string().optional(),
-    paymentIntentId: z.string().optional()
+    paymentIntentId: PaymentIntentIdSchema.optional()
 }).strict();
 
 export const ResetPasswordSchema = z.object({
@@ -57,23 +60,37 @@ export const CartMutationSchema = z.object({
     item: CartItemSchema
 }).strict();
 
+const GuestSessionIdSchema = z
+    .string()
+    .regex(/^[0-9a-f]{64}$/i, 'Invalid guest session identifier');
+
 export const CheckoutSchema = z.object({
-    guestSessionId: z.string().optional(),
+    guestSessionId: GuestSessionIdSchema.optional(),
     shippingAddress: z.object({
         email: NormalizedEmailSchema,
-        firstName: z.string(),
-        lastName: z.string(),
-        mobile: z.string(),
-        addressLine1: z.string(),
-        addressLine2: z.string().optional().nullable(),
-        city: z.string(),
-        state: z.string(),
-        postalCode: z.string(),
-        label: z.string().optional(),
+        firstName: z.string().trim().min(1, 'First name is required').max(100),
+        lastName: z.string().trim().min(1, 'Last name is required').max(100),
+        mobile: z.string().trim().min(7, 'Valid mobile number is required').max(30),
+        addressLine1: z.string().trim().min(3, 'Address line 1 is required').max(255),
+        addressLine2: z.string().trim().max(255).optional().nullable(),
+        city: z.string().trim().min(1, 'City is required').max(100),
+        state: z.string().trim().min(1, 'State / Province is required').max(100),
+        postalCode: z.string().trim().min(3, 'Postal code is required').max(20),
+        country: z
+            .string()
+            .trim()
+            .toUpperCase()
+            .regex(/^[A-Z]{2}$/, 'Use a 2-letter ISO country code (e.g. US)')
+            .default('US'),
+        label: z.string().trim().max(50).optional(),
         saveInfo: z.boolean().optional()
-    })
-    // Note: totalAmount is deliberately EXCLUDED to prevent payload manipulation. 
+    }).strict()
+    // Note: totalAmount is deliberately EXCLUDED to prevent payload manipulation.
     // The server calculates the price dynamically.
+}).strict();
+
+export const CancelCheckoutSchema = z.object({
+    guestSessionId: GuestSessionIdSchema.optional(),
 }).strict();
 
 export const SearchQuerySchema = z.object({
@@ -135,6 +152,7 @@ export const AddressItemSchema = z.object({
     city: z.string().max(100).optional(),
     state: z.string().max(100).optional(),
     postalCode: z.string().max(20).optional(),
+    country: z.string().trim().toUpperCase().regex(/^[A-Z]{2}$/).optional(),
     mobile: z.string().max(30).optional(),
     isDefault: z.boolean().optional(),
 });

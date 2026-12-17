@@ -20,11 +20,13 @@ import { RedisRateLimitStore } from './lib/rateLimitStore';
 import { assertJwtSecretsConfigured } from './lib/jwt';
 import { assertEmailConfig } from './lib/email';
 import { assertTurnstileConfig } from './middleware/turnstile';
+import { assertStripeConfig } from './lib/stripe';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env.local') });
 assertJwtSecretsConfigured();
 assertEmailConfig();
 assertTurnstileConfig();
+assertStripeConfig();
 
 /**
  * Validates production deployment topology (FRONTEND_URL, COOKIE_DOMAIN, TRUST_PROXY)
@@ -92,8 +94,8 @@ if (trustProxyEnv === 'false' || trustProxyEnv === '0') {
 // Security & Middlewares
 app.use(helmet());
 
-// NOTE: Stripe webhooks must use raw body buffer for signature verification
-app.post('/api/v1/webhooks/stripe', express.raw({ type: 'application/json' }), stripeWebhook);
+// NOTE: Stripe webhooks must use raw body buffer for signature verification (L1: explicit 512kb ceiling)
+app.post('/api/v1/webhooks/stripe', express.raw({ type: 'application/json', limit: '512kb' }), stripeWebhook);
 
 // General parsers
 app.use(express.json({ type: ['application/json', 'application/json; charset=utf-8'], limit: '10kb' }));
@@ -105,7 +107,7 @@ const corsOptions = {
     origin: allowedFrontendOrigin,
     credentials: true, // required for HttpOnly cookies
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Checkout-Mode'],
 };
 app.use(cors(corsOptions));
 

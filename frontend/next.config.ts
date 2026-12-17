@@ -2,6 +2,11 @@ import type { NextConfig } from "next";
 
 const isProd = process.env.NODE_ENV === "production";
 
+// When introducing a strict Content-Security-Policy header here, preserve Stripe Elements &
+// Cloudflare Turnstile origins so payment iframes and bot verification keep functioning:
+// - script-src: https://js.stripe.com https://challenges.cloudflare.com
+// - frame-src:  https://js.stripe.com https://hooks.stripe.com https://challenges.cloudflare.com
+// - connect-src: https://api.stripe.com
 const securityHeaders = [
   { key: "X-Frame-Options", value: "DENY" },
   { key: "X-Content-Type-Options", value: "nosniff" },

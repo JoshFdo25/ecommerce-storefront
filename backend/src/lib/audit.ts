@@ -16,7 +16,9 @@ export type StaffAuditAction =
     | 'staff.member.updated'
     | 'staff.member.deactivated'
     | 'customer.banned'
-    | 'order.status.updated';
+    | 'order.status.updated'
+    | 'order.cancelled'
+    | 'order.refunded';
 
 export interface StaffAuditEntry {
     actorStaffId?: string | null;

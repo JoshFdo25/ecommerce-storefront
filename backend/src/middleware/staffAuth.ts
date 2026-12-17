@@ -155,10 +155,6 @@ export const requireStaffAuth = (allowedRoles: ('manager' | 'admin')[] = []) => 
                 email: decoded.email,
                 jwtExp: typeof decoded.exp === 'number' ? decoded.exp : undefined,
             };
-            req.user = {
-                id: req.staff.id,
-                role: req.staff.role
-            };
             next();
         } catch (err) {
             console.error('Staff Auth Infrastructure Error:', err);

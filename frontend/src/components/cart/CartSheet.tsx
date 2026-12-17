@@ -1,16 +1,17 @@
 'use client';
 
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { useCartStore } from '@/store/cart';
 import { formatCurrency } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
-import { Minus, Plus, ShoppingCart, Trash2 } from 'lucide-react';
+import { Loader2, Minus, Plus, ShoppingCart, Trash2 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import Image from 'next/image';
 
 export function CartSheet() {
-  const { items, isOpen, setIsOpen, fetchCart, updateQuantity, removeFromCart } = useCartStore();
+  const { items, isOpen, setIsOpen, fetchCart, updateQuantity, flushPendingUpdates, removeFromCart } = useCartStore();
+  const [isNavigating, setIsNavigating] = useState(false);
   const router = useRouter();
 
   useEffect(() => {
@@ -23,9 +24,17 @@ export function CartSheet() {
     return items.reduce((acc, item) => acc + item.price * item.quantity, 0);
   }, [items]);
 
-  const handleCheckout = () => {
-    setIsOpen(false);
-    router.push('/checkout');
+  const handleCheckout = async () => {
+    if (isNavigating) return;
+    setIsNavigating(true);
+    try {
+      // Flush any pending 500ms debounced cart quantity updates before /checkout fetches cart (L1)
+      await flushPendingUpdates();
+      setIsOpen(false);
+      router.push('/checkout');
+    } finally {
+      setIsNavigating(false);
+    }
   };
 
   return (
@@ -105,11 +114,13 @@ export function CartSheet() {
               <span className="font-semibold text-lg">Subtotal</span>
               <span className="font-bold text-xl">{formatCurrency(subtotal)}</span>
             </div>
-            <p className="text-sm text-neutral-500 mb-6">Shipping and taxes calculated at checkout.</p>
+            <p className="text-sm text-neutral-500 mb-6">Free standard shipping. Final total confirmed at checkout.</p>
             <Button 
               className="w-full py-6 text-lg rounded-xl shadow-lg transition-transform hover:scale-[1.02]"
+              disabled={isNavigating}
               onClick={handleCheckout}
             >
+              {isNavigating ? <Loader2 className="w-5 h-5 mr-2 animate-spin" /> : null}
               Initiate Checkout
             </Button>
           </div>

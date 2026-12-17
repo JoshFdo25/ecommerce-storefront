@@ -2,28 +2,42 @@ import { Request, Response } from 'express';
 import crypto from 'crypto';
 import { db } from '../db';
 import { cartItems, products } from '../db/schema';
-import { eq, sql, inArray } from 'drizzle-orm';
+import { eq, sql, inArray, and } from 'drizzle-orm';
 import { redisClient } from '../lib/redis';
 import { withCustomerTransaction } from '../db/utils';
 import { migrateGuestCartToCustomer } from '../lib/cart';
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const GUEST_SESSION_REGEX = /^[0-9a-f]{64}$/i;
+
+const extractValidGuestSessionId = (raw: unknown): string | null => {
+    return typeof raw === 'string' && GUEST_SESSION_REGEX.test(raw) ? raw : null;
+};
+
+const parseStoredCartQuantity = (raw: string | null | undefined): number => {
+    if (!raw) return 0;
+    try {
+        const parsed = JSON.parse(raw);
+        const qty = Number(parsed?.quantity);
+        return Number.isInteger(qty) && qty > 0 ? qty : 0;
+    } catch {
+        return 0;
+    }
+};
+
 // Helper to validate or generate Guest Session ID
 const getOrGenerateGuestSessionId = (req: Request): string => {
-    let guestSessionId = req.body.guestSessionId || req.query.guestSessionId;
-    
-    // Validate that it's a 32-character hex string (generated from crypto.randomBytes)
-    const isValidFormat = typeof guestSessionId === 'string' && /^[0-9a-f]{64}$/i.test(guestSessionId);
-    
-    if (!guestSessionId || !isValidFormat) {
-        guestSessionId = crypto.randomBytes(32).toString('hex');
+    const validExisting = extractValidGuestSessionId(req.body?.guestSessionId || req.query?.guestSessionId);
+    if (validExisting) {
+        return validExisting;
     }
-    return guestSessionId;
+    return crypto.randomBytes(32).toString('hex');
 };
 
 export const addItem = async (req: Request, res: Response) => {
     try {
         const { item, guestSessionId } = req.body; // { productId, quantity }
-        const customerId = req.customer?.id || req.user?.id;
+        const customerId = req.customer?.id;
 
         if (customerId) {
             // If user has any items in guest cart, seamlessly merge them first
@@ -34,9 +48,13 @@ export const addItem = async (req: Request, res: Response) => {
             // AUTHENTICATED CUSTOMER CART (PostgreSQL via Drizzle under enforced RLS)
             await withCustomerTransaction(customerId, async (tx) => {
                 const productRes = await tx.execute(sql`SELECT stock_quantity, max_per_order FROM products WHERE id = ${item.productId} AND is_active = true`);
-                const stock = productRes.rows[0]?.stock_quantity || 0;
-                const maxPerOrder = productRes.rows[0]?.max_per_order;
-                const limit = maxPerOrder != null ? Math.min(stock, maxPerOrder) : stock;
+                const productRow = productRes.rows[0];
+                if (!productRow) {
+                    throw new Error('Product not found');
+                }
+                const stock = Number(productRow.stock_quantity || 0);
+                const maxPerOrder = productRow.max_per_order;
+                const limit = maxPerOrder != null ? Math.min(stock, Number(maxPerOrder)) : stock;
 
                 if (limit < item.quantity) {
                     throw new Error(stock < item.quantity ? 'Insufficient stock' : 'Exceeds maximum quantity per order');
@@ -55,8 +73,12 @@ export const addItem = async (req: Request, res: Response) => {
             const resolvedGuestSessionId = getOrGenerateGuestSessionId(req);
             const redisKey = `guest_cart:${resolvedGuestSessionId}`;
 
-            // Check stock directly from DB (no user context needed for simple SELECT)
-            const [product] = await db.select({ stock: products.stockQuantity, maxPerOrder: products.maxPerOrder }).from(products).where(eq(products.id, item.productId)).limit(1);
+            // Check active product & stock directly from DB (H3: exclude soft-deleted products)
+            const [product] = await db
+                .select({ stock: products.stockQuantity, maxPerOrder: products.maxPerOrder })
+                .from(products)
+                .where(and(eq(products.id, item.productId), eq(products.isActive, true)))
+                .limit(1);
             
             if (!product) {
                 return res.status(404).json({ error: 'Product not found' });
@@ -71,7 +93,7 @@ export const addItem = async (req: Request, res: Response) => {
 
             // Get existing item in Redis to increment
             const existingRaw = await redisClient.hget(redisKey, item.productId);
-            const existingQty = existingRaw ? JSON.parse(existingRaw).quantity : 0;
+            const existingQty = parseStoredCartQuantity(existingRaw);
             const newQty = Math.min(existingQty + item.quantity, limit);
 
             await redisClient.hset(redisKey, item.productId, JSON.stringify({ quantity: newQty }));
@@ -80,8 +102,14 @@ export const addItem = async (req: Request, res: Response) => {
             return res.json({ guestSessionId: resolvedGuestSessionId, success: true });
         }
     } catch (error: any) {
-        if (error.message === 'Insufficient stock') {
-            return res.status(400).json({ error: 'Insufficient stock' });
+        if (error?.message === 'Product not found') {
+            return res.status(404).json({ error: 'Product not found' });
+        }
+        if (
+            error?.message === 'Insufficient stock' ||
+            error?.message === 'Exceeds maximum quantity per order'
+        ) {
+            return res.status(400).json({ error: error.message });
         }
         console.error('Cart Add Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
@@ -90,8 +118,8 @@ export const addItem = async (req: Request, res: Response) => {
 
 export const getCart = async (req: Request, res: Response) => {
     try {
-        const customerId = req.customer?.id || req.user?.id;
-        const guestSessionId = (req.query.guestSessionId || req.body?.guestSessionId) as string;
+        const customerId = req.customer?.id;
+        const guestSessionId = extractValidGuestSessionId(req.query.guestSessionId || req.body?.guestSessionId);
 
         if (customerId) {
             // If user has any items in guest cart, seamlessly merge them first
@@ -100,13 +128,14 @@ export const getCart = async (req: Request, res: Response) => {
             }
 
             // AUTHENTICATED CUSTOMER CART
-            // Using withCustomerTransaction ensures RLS policies apply!
+            // Using withCustomerTransaction ensures RLS policies apply; exclude soft-deleted products (M3)
             const items = await withCustomerTransaction(customerId, async (tx) => {
                 const result = await tx.execute(sql`
                     SELECT ci.quantity, p.id as product_id, p.name, p.price, p.stock_quantity, p.max_per_order, p.images
                     FROM cart_items ci
                     JOIN products p ON ci.product_id = p.id
                     WHERE ci.customer_id = ${customerId}
+                      AND p.is_active = true
                 `);
                 return result.rows;
             });
@@ -117,11 +146,12 @@ export const getCart = async (req: Request, res: Response) => {
 
             const redisKey = `guest_cart:${guestSessionId}`;
             const rawItems = await redisClient.hgetall(redisKey);
-            
-            if (Object.keys(rawItems).length === 0) return res.json([]);
 
-            // Fetch product details for the guest cart
-            const productIds = Object.keys(rawItems);
+            // Filter strictly to valid UUID product keys before querying PostgreSQL (M3)
+            const productIds = Object.keys(rawItems).filter((id) => UUID_REGEX.test(id));
+            if (productIds.length === 0) return res.json([]);
+
+            // Fetch active product details for the guest cart (H3: exclude soft-deleted products)
             const productDetails = await db.select({
                 id: products.id,
                 name: products.name,
@@ -129,17 +159,19 @@ export const getCart = async (req: Request, res: Response) => {
                 stock: products.stockQuantity,
                 maxPerOrder: products.maxPerOrder,
                 images: products.images
-            }).from(products).where(inArray(products.id, productIds));
+            }).from(products).where(and(inArray(products.id, productIds), eq(products.isActive, true)));
 
-            const enrichedCart = productDetails.map(p => ({
-                product_id: p.id,
-                name: p.name,
-                price: p.price,
-                stock_quantity: p.stock,
-                max_per_order: p.maxPerOrder,
-                images: p.images,
-                quantity: JSON.parse(rawItems[p.id]).quantity
-            }));
+            const enrichedCart = productDetails
+                .map((p) => ({
+                    product_id: p.id,
+                    name: p.name,
+                    price: p.price,
+                    stock_quantity: p.stock,
+                    max_per_order: p.maxPerOrder,
+                    images: p.images,
+                    quantity: parseStoredCartQuantity(rawItems[p.id]),
+                }))
+                .filter((item) => item.quantity > 0);
 
             return res.json(enrichedCart);
         }
@@ -152,18 +184,20 @@ export const getCart = async (req: Request, res: Response) => {
 export const updateItem = async (req: Request, res: Response) => {
     try {
         const { item } = req.body; // { productId, quantity }
-        const customerId = req.customer?.id || req.user?.id;
+        const customerId = req.customer?.id;
 
         if (customerId) {
             let finalQty = 0;
             await withCustomerTransaction(customerId, async (tx) => {
-                const productRes = await tx.execute(sql`SELECT stock_quantity FROM products WHERE id = ${item.productId} AND is_active = true`);
-                const stock = productRes.rows[0]?.stock_quantity || 0;
+                const productRes = await tx.execute(sql`SELECT stock_quantity, max_per_order FROM products WHERE id = ${item.productId} AND is_active = true`);
+                const stock = Number(productRes.rows[0]?.stock_quantity || 0);
+                const maxPerOrder = productRes.rows[0]?.max_per_order;
+                const limit = maxPerOrder != null ? Math.min(stock, Number(maxPerOrder)) : stock;
 
-                if (item.quantity <= 0) {
+                if (item.quantity <= 0 || limit <= 0) {
                     await tx.execute(sql`DELETE FROM cart_items WHERE customer_id = ${customerId} AND product_id = ${item.productId}`);
                 } else {
-                    finalQty = Math.min(item.quantity, stock);
+                    finalQty = Math.min(item.quantity, limit);
                     await tx.execute(sql`
                         UPDATE cart_items SET quantity = ${finalQty}
                         WHERE customer_id = ${customerId} AND product_id = ${item.productId}
@@ -179,10 +213,21 @@ export const updateItem = async (req: Request, res: Response) => {
             if (item.quantity <= 0) {
                 await redisClient.hdel(redisKey, item.productId);
             } else {
-                const [product] = await db.select({ stock: products.stockQuantity }).from(products).where(eq(products.id, item.productId)).limit(1);
-                finalQty = Math.min(item.quantity, product?.stock || 0);
-                await redisClient.hset(redisKey, item.productId, JSON.stringify({ quantity: finalQty }));
-                await redisClient.expire(redisKey, 7 * 24 * 60 * 60);
+                const [product] = await db
+                    .select({ stock: products.stockQuantity, maxPerOrder: products.maxPerOrder })
+                    .from(products)
+                    .where(and(eq(products.id, item.productId), eq(products.isActive, true)))
+                    .limit(1);
+                const stock = product?.stock || 0;
+                const limit = product?.maxPerOrder != null ? Math.min(stock, product.maxPerOrder) : stock;
+
+                if (limit <= 0) {
+                    await redisClient.hdel(redisKey, item.productId);
+                } else {
+                    finalQty = Math.min(item.quantity, limit);
+                    await redisClient.hset(redisKey, item.productId, JSON.stringify({ quantity: finalQty }));
+                    await redisClient.expire(redisKey, 7 * 24 * 60 * 60);
+                }
             }
             return res.json({ guestSessionId, success: true, updatedItem: { product_id: item.productId, quantity: finalQty } });
         }
@@ -194,8 +239,11 @@ export const updateItem = async (req: Request, res: Response) => {
 
 export const removeItem = async (req: Request, res: Response) => {
     try {
-        const { productId } = req.params;
-        const customerId = req.customer?.id || req.user?.id;
+        const productId = String(req.params.productId || '').trim();
+        if (!UUID_REGEX.test(productId)) {
+            return res.status(400).json({ error: 'Invalid product identifier' });
+        }
+        const customerId = req.customer?.id;
 
         if (customerId) {
             await withCustomerTransaction(customerId, async (tx) => {
@@ -203,7 +251,7 @@ export const removeItem = async (req: Request, res: Response) => {
             });
             return res.json({ success: true });
         } else {
-            const guestSessionId = req.query.guestSessionId as string || req.body.guestSessionId;
+            const guestSessionId = extractValidGuestSessionId(req.query.guestSessionId || req.body?.guestSessionId);
             if (guestSessionId) {
                 const redisKey = `guest_cart:${guestSessionId}`;
                 await redisClient.hdel(redisKey, productId);
@@ -218,7 +266,7 @@ export const removeItem = async (req: Request, res: Response) => {
 
 export const clearCart = async (req: Request, res: Response) => {
     try {
-        const customerId = req.customer?.id || req.user?.id;
+        const customerId = req.customer?.id;
 
         if (customerId) {
             await withCustomerTransaction(customerId, async (tx) => {
@@ -226,7 +274,7 @@ export const clearCart = async (req: Request, res: Response) => {
             });
             return res.json({ success: true });
         } else {
-            const guestSessionId = req.query.guestSessionId as string || req.body.guestSessionId;
+            const guestSessionId = extractValidGuestSessionId(req.query.guestSessionId || req.body?.guestSessionId);
             if (guestSessionId) {
                 const redisKey = `guest_cart:${guestSessionId}`;
                 await redisClient.del(redisKey);

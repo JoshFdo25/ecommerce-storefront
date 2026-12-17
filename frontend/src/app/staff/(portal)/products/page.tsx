@@ -3,6 +3,7 @@
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { apiClient } from '@/lib/api';
+import { formatCurrency } from '@/lib/utils';
 import {
   Table,
   TableBody,
@@ -71,10 +72,6 @@ export default function ProductsDashboard() {
         } catch (error: any) {
             toast.error(error.response?.data?.error || "Failed to delete product");
         }
-    };
-
-    const formatCurrency = (cents: number) => {
-        return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(cents / 100);
     };
 
     const handleSort = (column: string) => {

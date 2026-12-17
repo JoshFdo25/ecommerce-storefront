@@ -13,6 +13,7 @@ import {
     enforceMinimumResponseTime,
 } from '../lib/crypto';
 import { executeCustomerRefreshRotation } from '../lib/customerRefresh';
+import { getStripeClient, sanitizeErrorForLog } from '../lib/stripe';
 import {
     signCustomerAccessToken,
     setCustomerCookies,
@@ -37,6 +38,112 @@ const generateCustomerTokens = (customer: { id: string; email: string }) => {
 const isPostgresUniqueViolation = (error: any): boolean => {
     return error?.code === '23505' || error?.cause?.code === '23505';
 };
+
+const PAYMENT_INTENT_ID_REGEX = /^pi_[A-Za-z0-9_]+$/;
+
+/**
+ * Links a paid/processing guest order (and its inventory reservations) to a customer
+ * inside an active DB transaction (H4). Returns the claimed order ID if matched.
+ */
+async function claimSettledGuestOrderInTx(
+    tx: any,
+    customerId: string,
+    email: string,
+    paymentIntentId: string,
+    includeStripeVerifiedUnpaid = false
+): Promise<string | null> {
+    if (!PAYMENT_INTENT_ID_REGEX.test(paymentIntentId)) {
+        return null;
+    }
+
+    const allowedStatuses = includeStripeVerifiedUnpaid
+        ? ['paid', 'processing', 'partially_refunded', 'unpaid']
+        : ['paid', 'processing', 'partially_refunded'];
+
+    const linkedOrder = await tx.execute(sql`
+        UPDATE orders
+        SET customer_id = ${customerId}::uuid,
+            updated_at = NOW()
+        WHERE stripe_payment_intent_id = ${paymentIntentId}
+          AND LOWER(shipping_address->>'email') = ${email}
+          AND customer_id IS NULL
+          AND status != 'cancelled'
+          AND payment_status = ANY(ARRAY[${sql.join(allowedStatuses.map((s) => sql`${s}`), sql`, `)}])
+        RETURNING id
+    `);
+    const claimedOrderId = linkedOrder.rows[0]?.id ? String(linkedOrder.rows[0].id) : null;
+    if (claimedOrderId) {
+        await tx.execute(sql`
+            UPDATE inventory_reservations
+            SET customer_id = ${customerId}::uuid
+            WHERE order_id = ${claimedOrderId}::uuid
+              AND customer_id IS NULL
+        `);
+    }
+    return claimedOrderId;
+}
+
+/**
+ * Slow-webhook guest claiming fallback (M3):
+ * When a guest completes payment and immediately signs in or verifies email before the
+ * Stripe webhook finishes committing `payment_status = 'paid' | 'processing'`, verify the
+ * live PaymentIntent status directly with Stripe (outside any DB lock) before linking.
+ * Unpaid/abandoned orders are still strictly refused.
+ */
+async function claimGuestOrderWithSlowWebhookFallback(
+    customerId: string,
+    email: string,
+    paymentIntentId: string
+): Promise<void> {
+    if (!PAYMENT_INTENT_ID_REGEX.test(paymentIntentId)) {
+        return;
+    }
+
+    try {
+        const candidateRes = await db.execute(sql`
+            SELECT id, total_amount, currency
+            FROM orders
+            WHERE stripe_payment_intent_id = ${paymentIntentId}
+              AND LOWER(shipping_address->>'email') = ${email}
+              AND customer_id IS NULL
+              AND status != 'cancelled'
+              AND payment_status = 'unpaid'
+            LIMIT 1
+        `);
+        const candidate = candidateRes.rows[0] as
+            | { id: string; total_amount: number | string; currency?: string | null }
+            | undefined;
+        if (!candidate) {
+            return;
+        }
+
+        const stripe = getStripeClient();
+        const pi = await stripe.paymentIntents.retrieve(paymentIntentId);
+        const expectedTotal = Number(candidate.total_amount);
+        const expectedCurrency = String(candidate.currency || 'usd').toLowerCase();
+        const actualCurrency = String(pi.currency || '').toLowerCase();
+        const amountReceived = Number(pi.amount_received || pi.amount || 0);
+
+        const isConfirmedByStripe =
+            (pi.status === 'succeeded' &&
+                actualCurrency === expectedCurrency &&
+                amountReceived >= expectedTotal) ||
+            (pi.status === 'processing' && actualCurrency === expectedCurrency);
+
+        if (!isConfirmedByStripe) {
+            return;
+        }
+
+        await db.transaction(async (tx) => {
+            await claimSettledGuestOrderInTx(tx, customerId, email, paymentIntentId, true);
+        });
+    } catch (err) {
+        console.warn('[CustomerAuth] Slow-webhook guest order claim verification skipped:', {
+            paymentIntentId,
+            error: sanitizeErrorForLog(err),
+        });
+    }
+}
 
 /**
  * Prevents dual-session cookie collisions: when a customer signs in on a browser
@@ -166,11 +273,16 @@ export const verifyEmail = async (req: Request, res: Response) => {
         const { passwordHash, firstName, lastName } = consumedData.user;
 
         // Transaction to create Customer and Customer Profile
+        let claimedGuestOrderId: string | null = null;
         const newCustomer = await db.transaction(async (tx) => {
             const [customer] = await tx
                 .insert(customers)
                 .values({ email, passwordHash })
                 .returning({ id: customers.id, email: customers.email });
+
+            if (!customer) {
+                throw new Error('Failed to create customer account');
+            }
 
             await tx.insert(customerProfiles).values({
                 customerId: customer.id,
@@ -178,19 +290,23 @@ export const verifyEmail = async (req: Request, res: Response) => {
                 lastName: lastName || null,
             });
 
-            // Link specific guest order if requested (case-insensitive email match)
+            // Link specific paid/processing guest order if requested (H4: never claim unpaid abandoned pending orders)
             if (paymentIntentId) {
-                await tx.execute(sql`
-                    UPDATE orders 
-                    SET customer_id = ${customer.id} 
-                    WHERE stripe_payment_intent_id = ${paymentIntentId}
-                      AND LOWER(shipping_address->>'email') = ${email}
-                      AND customer_id IS NULL
-                `);
+                claimedGuestOrderId = await claimSettledGuestOrderInTx(
+                    tx,
+                    customer.id,
+                    email,
+                    String(paymentIntentId)
+                );
             }
 
             return customer;
         });
+
+        // Slow-webhook fallback: verify live Stripe PI outside DB lock if webhook hasn't committed yet (M3)
+        if (paymentIntentId && !claimedGuestOrderId) {
+            await claimGuestOrderWithSlowWebhookFallback(newCustomer.id, email, String(paymentIntentId));
+        }
 
         // Consumed cleanly — clear attempts counter and prevent restoration in catch
         consumedPendingStr = null;
@@ -270,15 +386,14 @@ export const login = async (req: Request, res: Response) => {
         const hashedToken = crypto.createHash('sha256').update(refreshToken).digest('hex');
         await registerCustomerSession(customer.id, hashedToken);
 
-        // Link guest order if requested (case-insensitive email match)
+        // Link paid/processing guest order atomically if requested (H4, M3 slow-webhook fallback)
         if (paymentIntentId) {
-            await db.execute(sql`
-                UPDATE orders 
-                SET customer_id = ${customer.id} 
-                WHERE stripe_payment_intent_id = ${paymentIntentId}
-                  AND LOWER(shipping_address->>'email') = ${email}
-                  AND customer_id IS NULL
-            `);
+            const claimedOrderId = await db.transaction(async (tx) => {
+                return await claimSettledGuestOrderInTx(tx, customer.id, email, String(paymentIntentId));
+            });
+            if (!claimedOrderId) {
+                await claimGuestOrderWithSlowWebhookFallback(customer.id, email, String(paymentIntentId));
+            }
         }
 
         // Guest Cart Migration
