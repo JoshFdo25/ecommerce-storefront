@@ -3,12 +3,8 @@ import { customers, customerProfiles, orders, orderItems, products } from '../db
 import { eq, desc, inArray, sql, and, or, isNotNull } from 'drizzle-orm';
 import { withCustomerTransaction } from '../db/utils';
 import { PLACED_ORDER_PAYMENT_STATUSES } from '../lib/stripe';
-import { createClient } from '@supabase/supabase-js';
+import { supabaseAdmin as supabase } from '../lib/supabase';
 import sharp from 'sharp';
-
-const supabaseUrl = process.env.SUPABASE_URL!;
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
-const supabase = createClient(supabaseUrl, supabaseKey);
 
 export const uploadAvatar = async (req: Request, res: Response): Promise<void> => {
   try {

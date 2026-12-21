@@ -360,57 +360,65 @@ export const login = async (req: Request, res: Response) => {
         const { password, guestSessionId, paymentIntentId } = req.body;
         const email = String(req.body.email).trim().toLowerCase();
 
-        const [customer] = await db
-            .select()
+        // Single LEFT JOIN projection (R3 L3): halves DB round-trips and avoids loading shippingAddress JSONB
+        const [customerRow] = await db
+            .select({
+                id: customers.id,
+                email: customers.email,
+                passwordHash: customers.passwordHash,
+                isActive: customers.isActive,
+                isDeleted: customers.isDeleted,
+                firstName: customerProfiles.firstName,
+                lastName: customerProfiles.lastName,
+                avatarUrl: customerProfiles.avatarUrl,
+            })
             .from(customers)
+            .leftJoin(customerProfiles, eq(customerProfiles.customerId, customers.id))
             .where(eq(customers.email, email))
             .limit(1);
 
         // Always execute cost-12 bcrypt comparison to neutralize email enumeration timing side-channels
         const isValidPassword = await bcrypt.compare(
             password,
-            customer?.passwordHash || DUMMY_BCRYPT_HASH
+            customerRow?.passwordHash || DUMMY_BCRYPT_HASH
         );
 
-        if (!customer || customer.isDeleted || !customer.isActive || !isValidPassword) {
+        if (!customerRow || customerRow.isDeleted || !customerRow.isActive || !isValidPassword) {
             return res.status(401).json({ error: 'Invalid credentials' });
         }
 
-        const [profile] = await db
-            .select()
-            .from(customerProfiles)
-            .where(eq(customerProfiles.customerId, customer.id))
-            .limit(1);
-
-        const { accessToken, refreshToken } = generateCustomerTokens(customer);
+        const { accessToken, refreshToken } = generateCustomerTokens({
+            id: customerRow.id,
+            email: customerRow.email,
+        });
         const hashedToken = crypto.createHash('sha256').update(refreshToken).digest('hex');
-        await registerCustomerSession(customer.id, hashedToken);
+        await registerCustomerSession(customerRow.id, hashedToken);
 
         // Link paid/processing guest order atomically if requested (H4, M3 slow-webhook fallback)
         if (paymentIntentId) {
             const claimedOrderId = await db.transaction(async (tx) => {
-                return await claimSettledGuestOrderInTx(tx, customer.id, email, String(paymentIntentId));
+                return await claimSettledGuestOrderInTx(tx, customerRow.id, email, String(paymentIntentId));
             });
             if (!claimedOrderId) {
-                await claimGuestOrderWithSlowWebhookFallback(customer.id, email, String(paymentIntentId));
+                await claimGuestOrderWithSlowWebhookFallback(customerRow.id, email, String(paymentIntentId));
             }
         }
 
         // Guest Cart Migration
         if (guestSessionId) {
-            await migrateGuestCartToCustomer(customer.id, guestSessionId);
+            await migrateGuestCartToCustomer(customerRow.id, guestSessionId);
         }
 
         await clearOpposingStaffSession(req, res);
         setCustomerCookies(res, accessToken, refreshToken);
 
         const userPayload = {
-            id: customer.id,
+            id: customerRow.id,
             role: 'customer',
-            email: customer.email,
-            firstName: profile?.firstName,
-            lastName: profile?.lastName,
-            avatarUrl: profile?.avatarUrl
+            email: customerRow.email,
+            firstName: customerRow.firstName,
+            lastName: customerRow.lastName,
+            avatarUrl: customerRow.avatarUrl
         };
 
         return res.json(
@@ -456,7 +464,11 @@ export const forgotPassword = async (req: Request, res: Response) => {
     try {
         const email = String(req.body.email).trim().toLowerCase();
         const [customer] = await db
-            .select()
+            .select({
+                id: customers.id,
+                isActive: customers.isActive,
+                isDeleted: customers.isDeleted,
+            })
             .from(customers)
             .where(eq(customers.email, email))
             .limit(1);

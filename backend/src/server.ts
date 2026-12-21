@@ -15,14 +15,17 @@ import catalogRoutes from './routes/catalog';
 import profileRoutes from './routes/profileRoutes';
 import productRoutes from './routes/productRoutes';
 import adminRoutes from './routes/adminRoutes';
-import { startInventorySweeper } from './jobs/inventorySweeper';
+import { startInventorySweeper, stopInventorySweeper } from './jobs/inventorySweeper';
 import { RedisRateLimitStore } from './lib/rateLimitStore';
+import { closeRedisClient } from './lib/redis';
 import { assertJwtSecretsConfigured } from './lib/jwt';
 import { assertEmailConfig } from './lib/email';
 import { assertTurnstileConfig } from './middleware/turnstile';
 import { assertStripeConfig } from './lib/stripe';
+import { assertDatabaseConfig, closeDatabasePool } from './db';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env.local') });
+assertDatabaseConfig();
 assertJwtSecretsConfigured();
 assertEmailConfig();
 assertTurnstileConfig();
@@ -183,6 +186,43 @@ app.get('/api/v1/health', (req, res) => {
 // Start Cron Jobs
 startInventorySweeper();
 
-app.listen(port, () => {
+const server = app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
+
+let shuttingDown = false;
+async function gracefulShutdown(signal: string): Promise<void> {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Server] Received ${signal}; stopping scheduled jobs, closing HTTP server, and draining connections...`);
+
+    // Stop cron schedules immediately so no new background sweep starts while pools are draining (Final L2)
+    stopInventorySweeper();
+
+    const forceExitTimer = setTimeout(() => {
+        console.error('[Server] Graceful shutdown timed out after 10s; forcing exit.');
+        process.exit(1);
+    }, 10_000);
+    forceExitTimer.unref();
+
+    server.close(async () => {
+        const results = await Promise.allSettled([
+            closeDatabasePool(),
+            closeRedisClient(),
+        ]);
+
+        const failures = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+        if (failures.length > 0) {
+            for (const f of failures) {
+                console.error('[Server] Error draining resource during shutdown:', f.reason);
+            }
+            process.exit(1);
+        }
+
+        console.log('[Server] Scheduled jobs, PostgreSQL pool, and Redis client drained cleanly.');
+        process.exit(0);
+    });
+}
+
+process.on('SIGTERM', () => { void gracefulShutdown('SIGTERM'); });
+process.on('SIGINT', () => { void gracefulShutdown('SIGINT'); });

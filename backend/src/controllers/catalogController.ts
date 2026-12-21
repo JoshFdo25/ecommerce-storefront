@@ -1,19 +1,22 @@
 import { Request, Response } from 'express';
+import crypto from 'crypto';
 import { db } from '../db';
 import { products, categories } from '../db/schema';
-import { eq, and, asc, sql, aliasedTable } from 'drizzle-orm';
+import { eq, and, desc, aliasedTable } from 'drizzle-orm';
 import { withStaffTransaction } from '../db/utils';
-import { createClient } from '@supabase/supabase-js';
+import { bumpCatalogVersion, getCachedCategories, triggerFrontendRevalidation } from '../lib/cache';
+import {
+    supabaseAdmin as supabase,
+    extractStorageObjectPath,
+    removeStorageObjectsSafely,
+} from '../lib/supabase';
 import sharp from 'sharp';
 
-// Initialize Supabase Client
-const supabaseUrl = process.env.SUPABASE_URL!;
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY!; // Has bypass RLS
-const supabase = createClient(supabaseUrl, supabaseKey);
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const getProductBySlug = async (req: Request, res: Response) => {
     try {
-        const { slug } = req.params;
+        const slug = String(req.params.slug || '');
 
         const parentCategories = aliasedTable(categories, 'parent_categories');
         const result = await db
@@ -51,10 +54,12 @@ export const getProductBySlug = async (req: Request, res: Response) => {
 
 export const getPopularProductSlugs = async (req: Request, res: Response) => {
     try {
+        // Deterministic ordering aligned with idx_products_active_newest (R3 L4)
         const result = await db
             .select({ slug: products.slug })
             .from(products)
             .where(eq(products.isActive, true))
+            .orderBy(desc(products.createdAt), desc(products.id))
             .limit(100);
 
         return res.json(result);
@@ -66,53 +71,7 @@ export const getPopularProductSlugs = async (req: Request, res: Response) => {
 
 export const getCategories = async (req: Request, res: Response) => {
     try {
-        const rows = await db
-            .select({
-                id: categories.id,
-                name: categories.name,
-                slug: categories.slug,
-                parentId: categories.parentId,
-                imageUrl: categories.imageUrl,
-                attributeTemplate: categories.attributeTemplate,
-                directProductCount: sql<number>`cast(count(${products.id}) as integer)`,
-            })
-            .from(categories)
-            .leftJoin(
-                products,
-                and(eq(products.categoryId, categories.id), eq(products.isActive, true))
-            )
-            .groupBy(categories.id)
-            .orderBy(asc(categories.name));
-
-        // Build rolled-up product counts (direct products + all descendant subcategories)
-        const childrenMap = new Map<string, string[]>();
-        const directCountMap = new Map<string, number>();
-
-        for (const row of rows) {
-            directCountMap.set(row.id, Number(row.directProductCount) || 0);
-            if (row.parentId) {
-                const list = childrenMap.get(row.parentId) || [];
-                list.push(row.id);
-                childrenMap.set(row.parentId, list);
-            }
-        }
-
-        const getRolledUpCount = (catId: string, visited = new Set<string>()): number => {
-            if (visited.has(catId)) return 0;
-            visited.add(catId);
-            let total = directCountMap.get(catId) || 0;
-            const childIds = childrenMap.get(catId) || [];
-            for (const childId of childIds) {
-                total += getRolledUpCount(childId, visited);
-            }
-            return total;
-        };
-
-        const result = rows.map(({ directProductCount, ...cat }) => ({
-            ...cat,
-            productCount: getRolledUpCount(cat.id),
-        }));
-
+        const result = await getCachedCategories();
         return res.json(result);
     } catch (error) {
         console.error('Error fetching categories:', error);
@@ -121,6 +80,7 @@ export const getCategories = async (req: Request, res: Response) => {
 };
 
 export const uploadCategoryImage = async (req: Request, res: Response): Promise<void> => {
+    let newlyUploadedPath: string | null = null;
     try {
         const staffId = req.staff?.id;
         if (!staffId) {
@@ -128,53 +88,46 @@ export const uploadCategoryImage = async (req: Request, res: Response): Promise<
             return;
         }
 
-        const categoryId = String(req.params.id);
-        const file = req.file as Express.Multer.File;
+        const categoryId = String(req.params.id || '').trim();
+        if (!UUID_REGEX.test(categoryId)) {
+            res.status(400).json({ error: 'Invalid category identifier' });
+            return;
+        }
 
+        const file = req.file as Express.Multer.File;
         if (!file) {
             res.status(400).json({ error: 'No image file provided.' });
             return;
         }
 
-        // 0. Cleanup old image to prevent storage bloat (read under staff RLS)
+        // 1. Verify category exists under staff RLS before doing any CPU or Storage work (R3 M2)
         const existingCategory = await withStaffTransaction(staffId, async (tx) => {
             return await tx.query.categories.findFirst({
                 where: eq(categories.id, categoryId),
-                columns: { imageUrl: true }
+                columns: { id: true, imageUrl: true }
             });
         });
 
-        if (existingCategory?.imageUrl) {
-            const urlObj = new URL(existingCategory.imageUrl);
-            const pathSegments = urlObj.pathname.split('/categories/');
-            const oldPath = pathSegments.length > 1 ? pathSegments[1] : null;
-
-            if (oldPath) {
-                const { error: removeError } = await supabase.storage.from('categories').remove([oldPath]);
-                if (removeError) {
-                    console.error('Failed to remove old category image:', removeError);
-                }
-            }
+        if (!existingCategory) {
+            res.status(404).json({ error: 'Category not found' });
+            return;
         }
 
-        // Dynamic import for ESM file-type
+        // 2. Validate magic bytes, transcode, and upload strictly OUTSIDE DB transactions
+        //    and BEFORE removing any existing live image (R3 M2)
         const { fileTypeFromBuffer } = await import('file-type');
-
-        // Verify Magic Numbers
         const type = await fileTypeFromBuffer(file.buffer);
         if (!type || !type.mime.startsWith('image/')) {
-            throw new Error(`Invalid file type for file ${file.originalname}`);
+            res.status(400).json({ error: `Invalid file type for file ${file.originalname}` });
+            return;
         }
 
-        // Sanitize and Compress with Sharp
         const processedImageBuffer = await sharp(file.buffer)
             .resize(800, 800, { fit: 'inside', withoutEnlargement: true })
             .webp({ quality: 85 })
             .toBuffer();
 
-        // Upload to Supabase Storage
-        const fileName = `${categoryId}/${Date.now()}.webp`;
-        
+        const fileName = `${categoryId}/${Date.now()}-${crypto.randomBytes(4).toString('hex')}.webp`;
         const { error: uploadError } = await supabase
             .storage
             .from('categories')
@@ -186,26 +139,70 @@ export const uploadCategoryImage = async (req: Request, res: Response): Promise<
         if (uploadError) {
             throw new Error(`Failed to upload ${file.originalname}`);
         }
+        newlyUploadedPath = fileName;
 
-        // Return public URL
         const { data: { publicUrl } } = supabase
             .storage
             .from('categories')
             .getPublicUrl(fileName);
 
-        // Update Database under staff RLS
-        await withStaffTransaction(staffId, async (tx) => {
-            await tx.update(categories)
+        // 3. Persist the new image URL inside a tight millisecond-only DB transaction (R3 M2)
+        const txResult = await withStaffTransaction(staffId, async (tx) => {
+            const [currentRow] = await tx
+                .select({ imageUrl: categories.imageUrl })
+                .from(categories)
+                .where(eq(categories.id, categoryId))
+                .limit(1);
+
+            if (!currentRow) {
+                return { notFound: true as const };
+            }
+
+            const [updated] = await tx
+                .update(categories)
                 .set({ imageUrl: publicUrl })
-                .where(eq(categories.id, categoryId));
+                .where(eq(categories.id, categoryId))
+                .returning({ id: categories.id });
+
+            if (!updated) {
+                return { notFound: true as const };
+            }
+
+            return {
+                notFound: false as const,
+                committedOldImageUrl: currentRow.imageUrl,
+            };
         });
+
+        if (txResult.notFound) {
+            await removeStorageObjectsSafely('categories', [newlyUploadedPath]);
+            newlyUploadedPath = null;
+            res.status(404).json({ error: 'Category not found' });
+            return;
+        }
+
+        // DB commit succeeded — clear rollback tracker so catch cannot delete the live image
+        newlyUploadedPath = null;
+
+        // 4. Strictly POST-COMMIT: delete superseded old image safely (never before commit! — R3 M2)
+        if (txResult.committedOldImageUrl && txResult.committedOldImageUrl !== publicUrl) {
+            const oldPath = extractStorageObjectPath(txResult.committedOldImageUrl, 'categories');
+            if (oldPath) {
+                await removeStorageObjectsSafely('categories', [oldPath]);
+            }
+        }
+
+        await bumpCatalogVersion();
+        triggerFrontendRevalidation(['categories', 'catalog']).catch(console.error);
 
         res.status(200).json({
             message: 'Category image uploaded successfully',
             imageUrl: publicUrl
         });
-
     } catch (error: any) {
+        if (newlyUploadedPath) {
+            await removeStorageObjectsSafely('categories', [newlyUploadedPath]);
+        }
         console.error('Error uploading category image:', error);
         res.status(500).json({ error: error.message || 'Internal server error during upload.' });
     }

@@ -7,7 +7,8 @@ dotenv.config({ path: path.resolve(__dirname, '../../../.env.local') });
 
 async function main() {
     const pool = new Pool({
-        connectionString: process.env.DATABASE_URL,
+        // Prefer DIRECT_URL (:5432) for DDL/migrations when runtime DATABASE_URL uses Supavisor Transaction Mode (:6543)
+        connectionString: process.env.DIRECT_URL || process.env.DATABASE_URL,
     });
 
     console.log('Running 0003 migration manually...');

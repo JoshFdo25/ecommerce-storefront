@@ -3,7 +3,12 @@ import Stripe from 'stripe';
 import { db } from '../db';
 import { cartItems, orders, customers } from '../db/schema';
 import { eq, sql } from 'drizzle-orm';
-import { withCustomerTransaction, withGuestCheckoutTransaction } from '../db/utils';
+import {
+    withCustomerTransaction,
+    withGuestCheckoutTransaction,
+    aggregateStockByProduct,
+    restoreProductStockBatch,
+} from '../db/utils';
 import { redisClient, acquireRedisLock, releaseRedisLock } from '../lib/redis';
 import { migrateGuestCartToCustomer } from '../lib/cart';
 import {
@@ -72,7 +77,7 @@ function classifyCheckoutError(error: any): { statusCode: number; message: strin
     const pgCode = error?.code || error?.cause?.code;
     const pgMessage = String(error?.cause?.message || error?.message || '');
 
-    // Intentional RAISE EXCEPTION errors emitted by public.reserve_product_stock()
+    // Intentional RAISE EXCEPTION errors emitted by public.reserve_product_stock() / reserve_products_stock_batch()
     if (pgCode === 'P0001') {
         if (/out of stock|no longer available/i.test(pgMessage)) {
             return { statusCode: 409, message: pgMessage };
@@ -188,23 +193,11 @@ async function releaseOrderReservationsAndCancel(
             RETURNING product_id, quantity
         `);
 
-        // Aggregate per product and sort deterministically before restoring stock
-        const restoreByProduct = new Map<string, number>();
-        for (const row of releasedRows.rows as Array<{ product_id: string; quantity: number }>) {
-            const qty = Number(row.quantity);
-            if (qty > 0) {
-                restoreByProduct.set(row.product_id, (restoreByProduct.get(row.product_id) || 0) + qty);
-            }
-        }
-
-        for (const productId of Array.from(restoreByProduct.keys()).sort()) {
-            const qty = restoreByProduct.get(productId)!;
-            await tx.execute(sql`
-                UPDATE products
-                SET stock_quantity = stock_quantity + ${qty}
-                WHERE id = ${productId}::uuid
-            `);
-        }
+        // Aggregate per product and restore all stock in ONE deadlock-safe set-based round-trip (R2 L1)
+        const restoreByProduct = aggregateStockByProduct(
+            releasedRows.rows as Array<{ product_id: string; quantity: number }>
+        );
+        await restoreProductStockBatch(tx, restoreByProduct);
 
         await tx.execute(sql`
             UPDATE orders
@@ -548,20 +541,41 @@ export const createCheckoutSession = async (req: Request, res: Response) => {
             let totalAmount = 0;
             const processedItems: ProcessedCheckoutItem[] = [];
 
-            for (const item of cartToProcess) {
-                // Atomically lock product row, verify stock & max_per_order, and decrement via SECURITY DEFINER helper
-                const productRes = await tx.execute(sql`
-                    SELECT id, name, price, stock_quantity
-                    FROM public.reserve_product_stock(${item.productId}::uuid, ${item.quantity}::integer)
-                `);
+            const productIdsSql = sql.join(
+                cartToProcess.map((item) => sql`${item.productId}::uuid`),
+                sql`, `
+            );
+            const quantitiesSql = sql.join(
+                cartToProcess.map((item) => sql`${item.quantity}::integer`),
+                sql`, `
+            );
 
-                const product = productRes.rows[0];
-                if (!product) {
-                    throw new CheckoutDomainError(409, 'One or more items in your cart are out of stock', 'OUT_OF_STOCK');
-                }
+            // Atomically lock ALL cart products in deterministic UUID order, verify stock & max_per_order,
+            // and decrement in ONE set-based DB round-trip (L3).
+            const productRes = await tx.execute(sql`
+                SELECT id, name, price, stock_quantity, reserved_quantity
+                FROM public.reserve_products_stock_batch(
+                    ARRAY[${productIdsSql}]::uuid[],
+                    ARRAY[${quantitiesSql}]::integer[]
+                )
+            `);
 
+            const reservedRows = productRes.rows as Array<{
+                id: string;
+                name: string;
+                price: string | number;
+                stock_quantity: number;
+                reserved_quantity: number;
+            }>;
+
+            if (reservedRows.length === 0) {
+                throw new CheckoutDomainError(409, 'One or more items in your cart are out of stock', 'OUT_OF_STOCK');
+            }
+
+            for (const product of reservedRows) {
                 const unitPrice = Number(product.price);
-                totalAmount += unitPrice * item.quantity;
+                const reservedQty = Number(product.reserved_quantity);
+                totalAmount += unitPrice * reservedQty;
                 processedItems.push({
                     product: {
                         id: String(product.id),
@@ -569,7 +583,7 @@ export const createCheckoutSession = async (req: Request, res: Response) => {
                         price: unitPrice,
                         stock_quantity: Number(product.stock_quantity),
                     },
-                    quantity: item.quantity,
+                    quantity: reservedQty,
                 });
             }
 
@@ -602,20 +616,32 @@ export const createCheckoutSession = async (req: Request, res: Response) => {
 
             let reservationExpiresAt = new Date(Date.now() + reservationTtlMinutes * 60 * 1000).toISOString();
 
-            for (const pItem of processedItems) {
-                await tx.execute(sql`
-                    INSERT INTO order_items (order_id, product_id, product_name_at_purchase, quantity, price_at_purchase)
-                    VALUES (${orderId}::uuid, ${pItem.product.id}::uuid, ${pItem.product.name}, ${pItem.quantity}, ${pItem.product.price})
-                `);
+            const orderItemValues = sql.join(
+                processedItems.map(
+                    (pItem) =>
+                        sql`(${orderId}::uuid, ${pItem.product.id}::uuid, ${pItem.product.name}, ${pItem.quantity}, ${pItem.product.price})`
+                ),
+                sql`, `
+            );
+            await tx.execute(sql`
+                INSERT INTO order_items (order_id, product_id, product_name_at_purchase, quantity, price_at_purchase)
+                VALUES ${orderItemValues}
+            `);
 
-                const resRow = await tx.execute(sql`
-                    INSERT INTO inventory_reservations (order_id, customer_id, product_id, quantity, status, expires_at)
-                    VALUES (${orderId}::uuid, ${customerId || null}, ${pItem.product.id}::uuid, ${pItem.quantity}, 'reserved', NOW() + (${reservationTtlMinutes} * INTERVAL '1 minute'))
-                    RETURNING expires_at
-                `);
-                if (resRow.rows[0]?.expires_at) {
-                    reservationExpiresAt = new Date(resRow.rows[0].expires_at).toISOString();
-                }
+            const reservationValues = sql.join(
+                processedItems.map(
+                    (pItem) =>
+                        sql`(${orderId}::uuid, ${customerId || null}, ${pItem.product.id}::uuid, ${pItem.quantity}, 'reserved', NOW() + (${reservationTtlMinutes} * INTERVAL '1 minute'))`
+                ),
+                sql`, `
+            );
+            const resRow = await tx.execute(sql`
+                INSERT INTO inventory_reservations (order_id, customer_id, product_id, quantity, status, expires_at)
+                VALUES ${reservationValues}
+                RETURNING expires_at
+            `);
+            if (resRow.rows[0]?.expires_at) {
+                reservationExpiresAt = new Date(resRow.rows[0].expires_at).toISOString();
             }
 
             // Save address to customer's address book if requested
@@ -1223,23 +1249,10 @@ export const stripeWebhook = async (req: Request, res: Response) => {
                               AND status = 'reserved'
                             RETURNING product_id, quantity
                         `);
-                        const mismatchRestoreByProduct = new Map<string, number>();
-                        for (const row of mismatchReleased.rows as Array<{ product_id: string; quantity: number }>) {
-                            const qty = Number(row.quantity);
-                            if (qty > 0) {
-                                mismatchRestoreByProduct.set(
-                                    row.product_id,
-                                    (mismatchRestoreByProduct.get(row.product_id) || 0) + qty
-                                );
-                            }
-                        }
-                        for (const productId of Array.from(mismatchRestoreByProduct.keys()).sort()) {
-                            await tx.execute(sql`
-                                UPDATE products
-                                SET stock_quantity = stock_quantity + ${mismatchRestoreByProduct.get(productId)!}
-                                WHERE id = ${productId}::uuid
-                            `);
-                        }
+                        const mismatchRestoreByProduct = aggregateStockByProduct(
+                            mismatchReleased.rows as Array<{ product_id: string; quantity: number }>
+                        );
+                        await restoreProductStockBatch(tx, mismatchRestoreByProduct);
 
                         await tx.execute(sql`
                             UPDATE orders
@@ -1298,38 +1311,60 @@ export const stripeWebhook = async (req: Request, res: Response) => {
                         let reReservedOk = true;
                         try {
                             await tx.transaction(async (spTx: any) => {
-                                // First restore any partial reservations that were just flipped to 'sold'
+                                // First restore any partial reservations that were just flipped to 'sold' (batched — R2 L1)
                                 if (soldRes.rows.length > 0) {
-                                    for (const partial of soldRes.rows as Array<{
+                                    const partialRows = soldRes.rows as Array<{
                                         id: string;
                                         product_id: string;
                                         quantity: number;
-                                    }>) {
-                                        await spTx.execute(sql`
-                                            UPDATE inventory_reservations
-                                            SET status = 'released'
-                                            WHERE id = ${partial.id}::uuid
-                                        `);
-                                        await spTx.execute(sql`
-                                            UPDATE products
-                                            SET stock_quantity = stock_quantity + ${Number(partial.quantity)}
-                                            WHERE id = ${partial.product_id}::uuid
-                                        `);
-                                    }
+                                    }>;
+                                    const partialIdsSql = sql.join(
+                                        partialRows.map((p) => sql`${p.id}::uuid`),
+                                        sql`, `
+                                    );
+                                    await spTx.execute(sql`
+                                        UPDATE inventory_reservations
+                                        SET status = 'released'
+                                        WHERE id = ANY(ARRAY[${partialIdsSql}]::uuid[])
+                                    `);
+                                    await restoreProductStockBatch(spTx, aggregateStockByProduct(partialRows));
                                 }
 
-                                for (const item of itemsRows) {
-                                    if (!item.product_id) {
-                                        throw new Error('Product no longer exists');
-                                    }
-                                    await spTx.execute(sql`
-                                        SELECT id FROM public.reserve_product_stock(${item.product_id}::uuid, ${Number(item.quantity)}::integer)
-                                    `);
-                                    await spTx.execute(sql`
-                                        INSERT INTO inventory_reservations (order_id, customer_id, product_id, quantity, status, expires_at)
-                                        VALUES (${order.id}::uuid, ${order.customer_id || null}, ${item.product_id}::uuid, ${Number(item.quantity)}, 'sold', NOW())
-                                    `);
+                                if (itemsRows.length === 0 || itemsRows.some((item) => !item.product_id)) {
+                                    throw new Error('Product no longer exists');
                                 }
+
+                                const reReserveProductIdsSql = sql.join(
+                                    itemsRows.map((item) => sql`${item.product_id}::uuid`),
+                                    sql`, `
+                                );
+                                const reReserveQuantitiesSql = sql.join(
+                                    itemsRows.map((item) => sql`${Number(item.quantity)}::integer`),
+                                    sql`, `
+                                );
+
+                                const reReservedRes = await spTx.execute(sql`
+                                    SELECT id, reserved_quantity
+                                    FROM public.reserve_products_stock_batch(
+                                        ARRAY[${reReserveProductIdsSql}]::uuid[],
+                                        ARRAY[${reReserveQuantitiesSql}]::integer[]
+                                    )
+                                `);
+                                const reReservedRows = reReservedRes.rows as Array<{
+                                    id: string;
+                                    reserved_quantity: number;
+                                }>;
+                                const soldReservationValues = sql.join(
+                                    reReservedRows.map(
+                                        (row) =>
+                                            sql`(${order.id}::uuid, ${order.customer_id || null}, ${row.id}::uuid, ${Number(row.reserved_quantity)}, 'sold', NOW())`
+                                    ),
+                                    sql`, `
+                                );
+                                await spTx.execute(sql`
+                                    INSERT INTO inventory_reservations (order_id, customer_id, product_id, quantity, status, expires_at)
+                                    VALUES ${soldReservationValues}
+                                `);
                             });
                         } catch (reReserveErr: any) {
                             reReservedOk = false;
@@ -1340,24 +1375,23 @@ export const stripeWebhook = async (req: Request, res: Response) => {
                         }
 
                         if (!reReservedOk) {
-                            // Release any partial reservations that might have been flipped before the savepoint
+                            // Release any partial reservations that might have been flipped before the savepoint (batched — R2 L1)
                             if (soldRes.rows.length > 0) {
-                                for (const partial of soldRes.rows as Array<{
+                                const partialRows = soldRes.rows as Array<{
                                     id: string;
                                     product_id: string;
                                     quantity: number;
-                                }>) {
-                                    await tx.execute(sql`
-                                        UPDATE inventory_reservations
-                                        SET status = 'released'
-                                        WHERE id = ${partial.id}::uuid
-                                    `);
-                                    await tx.execute(sql`
-                                        UPDATE products
-                                        SET stock_quantity = stock_quantity + ${Number(partial.quantity)}
-                                        WHERE id = ${partial.product_id}::uuid
-                                    `);
-                                }
+                                }>;
+                                const partialIdsSql = sql.join(
+                                    partialRows.map((p) => sql`${p.id}::uuid`),
+                                    sql`, `
+                                );
+                                await tx.execute(sql`
+                                    UPDATE inventory_reservations
+                                    SET status = 'released'
+                                    WHERE id = ANY(ARRAY[${partialIdsSql}]::uuid[])
+                                `);
+                                await restoreProductStockBatch(tx, aggregateStockByProduct(partialRows));
                             }
 
                             await tx.execute(sql`
@@ -1407,30 +1441,45 @@ export const stripeWebhook = async (req: Request, res: Response) => {
                             );
                         }
                     }
-                    const purchasedItems = Array.from(purchasedQtyByProduct.entries()).map(([productId, quantity]) => ({
-                        productId,
-                        quantity,
-                    }));
+                    const purchasedItems = Array.from(purchasedQtyByProduct.entries())
+                        .map(([productId, quantity]) => ({ productId, quantity }))
+                        .sort((a, b) => a.productId.localeCompare(b.productId));
 
                     if (order.customer_id && purchasedItems.length > 0) {
-                        for (const { productId: pid, quantity: purchasedQty } of purchasedItems) {
-                            const decremented = await tx.execute(sql`
-                                UPDATE cart_items
-                                SET quantity = quantity - ${purchasedQty}
-                                WHERE customer_id = ${order.customer_id}::uuid
-                                  AND product_id = ${pid}::uuid
-                                  AND quantity > ${purchasedQty}
-                                RETURNING id
-                            `);
-                            if (decremented.rows.length === 0) {
-                                await tx.execute(sql`
-                                    DELETE FROM cart_items
-                                    WHERE customer_id = ${order.customer_id}::uuid
-                                      AND product_id = ${pid}::uuid
-                                      AND quantity <= ${purchasedQty}
-                                `);
-                            }
-                        }
+                        const purchasedValuesSql = sql.join(
+                            purchasedItems.map(
+                                ({ productId: pid, quantity: purchasedQty }) =>
+                                    sql`(${pid}::uuid, ${purchasedQty}::integer)`
+                            ),
+                            sql`, `
+                        );
+
+                        // Single atomic CTE (R3 L1): decrements items with remaining qty and deletes
+                        // fully-purchased items in ONE DB round-trip (replacing 2N sequential queries).
+                        await tx.execute(sql`
+                            WITH purchased(product_id, qty) AS (
+                                VALUES ${purchasedValuesSql}
+                            ),
+                            decremented AS (
+                                UPDATE cart_items ci
+                                SET quantity = ci.quantity - p.qty
+                                FROM purchased p
+                                WHERE ci.customer_id = ${order.customer_id}::uuid
+                                  AND ci.product_id = p.product_id
+                                  AND ci.quantity > p.qty
+                                RETURNING ci.product_id
+                            )
+                            DELETE FROM cart_items ci
+                            USING purchased p
+                            WHERE ci.customer_id = ${order.customer_id}::uuid
+                              AND ci.product_id = p.product_id
+                              AND ci.quantity <= p.qty
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                  FROM decremented d
+                                  WHERE d.product_id = ci.product_id
+                              )
+                        `);
                     }
 
                     const guestSessionMeta = paymentIntent.metadata?.guestSessionId;
@@ -1541,20 +1590,10 @@ export const stripeWebhook = async (req: Request, res: Response) => {
                             RETURNING product_id, quantity
                         `);
 
-                        const restoreByProduct = new Map<string, number>();
-                        for (const row of releasedRows.rows as Array<{ product_id: string; quantity: number }>) {
-                            const qty = Number(row.quantity);
-                            if (qty > 0) {
-                                restoreByProduct.set(row.product_id, (restoreByProduct.get(row.product_id) || 0) + qty);
-                            }
-                        }
-                        for (const productId of Array.from(restoreByProduct.keys()).sort()) {
-                            await tx.execute(sql`
-                                UPDATE products
-                                SET stock_quantity = stock_quantity + ${restoreByProduct.get(productId)!}
-                                WHERE id = ${productId}::uuid
-                            `);
-                        }
+                        const restoreByProduct = aggregateStockByProduct(
+                            releasedRows.rows as Array<{ product_id: string; quantity: number }>
+                        );
+                        await restoreProductStockBatch(tx, restoreByProduct);
 
                         await tx.execute(sql`
                             UPDATE orders

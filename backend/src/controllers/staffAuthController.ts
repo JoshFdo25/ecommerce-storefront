@@ -709,8 +709,19 @@ export const staffRefresh = async (req: Request, res: Response) => {
                 return res.status(401).json({ error: 'Invalid or expired staff session' });
             }
 
+            // Explicit column projection (Final L1): avoids loading passwordHash or encrypted MFA secrets
             const [staff] = await db
-                .select()
+                .select({
+                    id: staffUsers.id,
+                    email: staffUsers.email,
+                    role: staffUsers.role,
+                    permissions: staffUsers.permissions,
+                    firstName: staffUsers.firstName,
+                    lastName: staffUsers.lastName,
+                    avatarUrl: staffUsers.avatarUrl,
+                    isActive: staffUsers.isActive,
+                    totpEnabled: staffUsers.totpEnabled,
+                })
                 .from(staffUsers)
                 .where(eq(staffUsers.id, staffId))
                 .limit(1);
@@ -821,9 +832,9 @@ export const acceptStaffInvite = async (req: Request, res: Response) => {
         const email = String(inviteData.email).trim().toLowerCase();
         const { role, permissions = [] } = inviteData;
 
-        // Check if staff user already exists
+        // Check if staff user already exists (minimal existence projection — Final L1)
         const [existingStaff] = await db
-            .select()
+            .select({ id: staffUsers.id })
             .from(staffUsers)
             .where(eq(staffUsers.email, email))
             .limit(1);
@@ -846,7 +857,16 @@ export const acceptStaffInvite = async (req: Request, res: Response) => {
                 lastName: lastName || null,
                 isActive: true
             })
-            .returning();
+            .returning({
+                id: staffUsers.id,
+                email: staffUsers.email,
+                role: staffUsers.role,
+                permissions: staffUsers.permissions,
+                firstName: staffUsers.firstName,
+                lastName: staffUsers.lastName,
+                avatarUrl: staffUsers.avatarUrl,
+                totpEnabled: staffUsers.totpEnabled,
+            });
 
         // Consumed cleanly — do not restore on any post-commit error
         consumedInviteStr = null;
@@ -906,7 +926,10 @@ export const staffForgotPassword = async (req: Request, res: Response) => {
     try {
         const email = String(req.body.email).trim().toLowerCase();
         const [staff] = await db
-            .select()
+            .select({
+                id: staffUsers.id,
+                isActive: staffUsers.isActive,
+            })
             .from(staffUsers)
             .where(eq(staffUsers.email, email))
             .limit(1);

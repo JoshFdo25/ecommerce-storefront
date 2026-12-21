@@ -2,15 +2,36 @@ import { Request, Response } from 'express';
 import { products } from '../db/schema';
 import { eq } from 'drizzle-orm';
 import { withStaffTransaction } from '../db/utils';
-import { createClient } from '@supabase/supabase-js';
+import { bumpCatalogVersion, triggerFrontendRevalidation } from '../lib/cache';
+import { supabaseAdmin as supabase } from '../lib/supabase';
 import sharp from 'sharp';
 
-// Initialize Supabase Client
-const supabaseUrl = process.env.SUPABASE_URL!;
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY!; // Has bypass RLS
-const supabase = createClient(supabaseUrl, supabaseKey);
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function extractProductStoragePath(url: string): string | null {
+  try {
+    const urlObj = new URL(url);
+    const pathSegments = urlObj.pathname.split('/products/');
+    return pathSegments.length > 1 && pathSegments[1] ? pathSegments[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+async function cleanupProductStoragePaths(paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
+  try {
+    const { error } = await supabase.storage.from('products').remove(paths);
+    if (error) {
+      console.error('Failed to remove product images from storage:', error);
+    }
+  } catch (err) {
+    console.error('Unexpected error removing product images from storage:', err);
+  }
+}
 
 export const uploadProductImages = async (req: Request, res: Response): Promise<void> => {
+  const newlyUploadedPaths: string[] = [];
   try {
     const staffId = req.staff?.id;
     if (!staffId) {
@@ -18,7 +39,11 @@ export const uploadProductImages = async (req: Request, res: Response): Promise<
       return;
     }
 
-    const productId = String(req.params.id);
+    const productId = String(req.params.id || '').trim();
+    if (!UUID_REGEX.test(productId)) {
+      res.status(400).json({ error: 'Invalid product ID format' });
+      return;
+    }
     const files = req.files as Express.Multer.File[];
 
     if (!files || files.length === 0) {
@@ -26,53 +51,35 @@ export const uploadProductImages = async (req: Request, res: Response): Promise<
       return;
     }
 
-    // 0. Cleanup old images to prevent storage bloat (read under staff RLS)
+    // 1. Verify product exists & capture previous image URLs under staff RLS (before transcoding/uploading)
     const existingProduct = await withStaffTransaction(staffId, async (tx) => {
       return await tx.query.products.findFirst({
         where: eq(products.id, productId),
-        columns: { images: true }
+        columns: { id: true, images: true }
       });
     });
 
-    if (existingProduct?.images && Array.isArray(existingProduct.images) && existingProduct.images.length > 0) {
-      const oldPaths = existingProduct.images.map((url: string) => {
-        // Extract the path from the Supabase public URL
-        // Example: https://<project>.supabase.co/storage/v1/object/public/products/<productId>/<filename>.webp
-        const urlObj = new URL(url);
-        const pathSegments = urlObj.pathname.split('/products/');
-        return pathSegments.length > 1 ? pathSegments[1] : null;
-      }).filter((path): path is string => path !== null);
-
-      if (oldPaths.length > 0) {
-        const { error: removeError } = await supabase.storage.from('products').remove(oldPaths);
-        if (removeError) {
-          console.error('Failed to remove old product images:', removeError);
-        }
-      }
+    if (!existingProduct) {
+      res.status(404).json({ error: 'Product not found' });
+      return;
     }
 
-    // Dynamic import for ESM file-type
+    // 2. Process and upload all files strictly outside DB transactions
     const { fileTypeFromBuffer } = await import('file-type');
-
-    // 1 & 2 & 3. Process and upload all files concurrently while preserving order
     const imageUrls = await Promise.all(
       files.map(async (file, index) => {
-        // Verify Magic Numbers
         const type = await fileTypeFromBuffer(file.buffer);
         if (!type || !type.mime.startsWith('image/')) {
           throw new Error(`Invalid file type for file ${file.originalname}`);
         }
 
-        // Sanitize and Compress with Sharp
         const processedImageBuffer = await sharp(file.buffer)
           .resize(800, 800, { fit: 'inside', withoutEnlargement: true })
           .webp({ quality: 85 })
           .toBuffer();
 
-        // Upload to Supabase Storage
         const fileName = `${productId}/${Date.now()}-${index}.webp`;
-        
-        const { data: uploadData, error: uploadError } = await supabase
+        const { error: uploadError } = await supabase
           .storage
           .from('products')
           .upload(fileName, processedImageBuffer, {
@@ -84,7 +91,7 @@ export const uploadProductImages = async (req: Request, res: Response): Promise<
           throw new Error(`Failed to upload ${file.originalname}`);
         }
 
-        // Return public URL to preserve array ordering
+        newlyUploadedPaths.push(fileName);
         const { data: { publicUrl } } = supabase
           .storage
           .from('products')
@@ -94,20 +101,33 @@ export const uploadProductImages = async (req: Request, res: Response): Promise<
       })
     );
 
-    // 4. Update Database under staff RLS (Replaces existing)
+    // 3. Update database under staff RLS
     await withStaffTransaction(staffId, async (tx) => {
       await tx.update(products)
         .set({ images: imageUrls })
         .where(eq(products.id, productId));
     });
 
+    // 4. Strictly post-commit: remove superseded old images from Storage
+    if (Array.isArray(existingProduct.images) && existingProduct.images.length > 0) {
+      const oldPaths = (existingProduct.images as string[])
+        .map(extractProductStoragePath)
+        .filter((p): p is string => Boolean(p));
+      await cleanupProductStoragePaths(oldPaths);
+    }
+
+    // 5. Invalidate Redis catalog/search caches & Next.js revalidation tags (R2 M4)
+    await bumpCatalogVersion();
+    triggerFrontendRevalidation(['products', 'catalog']).catch(console.error);
+
     res.status(200).json({
       message: 'Product images uploaded successfully',
       images: imageUrls
     });
-
   } catch (error: any) {
+    await cleanupProductStoragePaths(newlyUploadedPaths);
     console.error('Error uploading product images:', error);
-    res.status(500).json({ error: error.message || 'Internal server error during upload.' });
+    const status = typeof error?.message === 'string' && error.message.startsWith('Invalid file type') ? 400 : 500;
+    res.status(status).json({ error: error.message || 'Internal server error during upload.' });
   }
 };

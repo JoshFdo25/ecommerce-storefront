@@ -1,6 +1,6 @@
 import { db } from '../db';
 import { categories, products } from '../db/schema';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 
 const preservedUnits = new Set([
     'mm', 'cm', 'm', 'km', 'hz', 'khz', 'mhz', 'ghz', 
@@ -103,7 +103,8 @@ export function toSmartTitleCase(str: string): string {
  */
 export async function canonicalizeProductAttributes(
     rawAttributes: any, 
-    categoryId?: string | null
+    categoryId?: string | null,
+    queryDb: Pick<typeof db, 'select'> = db
 ): Promise<Record<string, string[]> | null> {
     if (!rawAttributes || typeof rawAttributes !== 'object') {
         return null;
@@ -116,7 +117,7 @@ export async function canonicalizeProductAttributes(
     // 1. Fetch category template keys if categoryId is provided
     if (categoryId) {
         try {
-            const catRes = await db.select({ attributeTemplate: categories.attributeTemplate })
+            const catRes = await queryDb.select({ attributeTemplate: categories.attributeTemplate })
                 .from(categories)
                 .where(eq(categories.id, categoryId))
                 .limit(1);
@@ -131,10 +132,10 @@ export async function canonicalizeProductAttributes(
                 });
             }
 
-            // Fetch existing category products to build canonical key/value dictionaries
-            const catProducts = await db.select({ attributes: products.attributes })
+            // Fetch existing active category products to build canonical key/value dictionaries
+            const catProducts = await queryDb.select({ attributes: products.attributes })
                 .from(products)
-                .where(eq(products.categoryId, categoryId))
+                .where(and(eq(products.categoryId, categoryId), eq(products.isActive, true)))
                 .limit(100);
 
             catProducts.forEach(p => {
@@ -227,19 +228,25 @@ export async function canonicalizeProductAttributes(
     return Object.keys(result).length > 0 ? result : null;
 }
 
+export interface SqlAttributeFacetRow {
+    attrKey: string;
+    attrVal: string;
+    count: number;
+}
+
+type FacetKeyGroup = {
+    keyVariants: Map<string, number>;
+    values: Map<string, Map<string, number>>; // normVal -> Map<casingVariant, count>
+};
+
 /**
- * Computes canonical search facets from aggregated product rows.
- * Prevents typos or lower-frequency variations from replacing established canonical casings.
+ * Shared finalizer turning grouped `(key, value)` frequency maps into canonically-cased
+ * search facets. Used by both SQL-aggregated facet tuples and legacy raw product rows.
  */
-export function computeCanonicalFacets(
-    facetRows: any[], 
+function finalizeCanonicalFacets(
+    keyGroups: Map<string, FacetKeyGroup>,
     categoryTemplates?: (string[] | null | undefined)[]
 ): Record<string, string[]> {
-    const keyGroups = new Map<string, {
-        keyVariants: Map<string, number>;
-        values: Map<string, Map<string, number>>; // normVal -> Map<casingVariant, count>
-    }>();
-
     const templateKeyMap = new Map<string, string>();
     if (categoryTemplates && Array.isArray(categoryTemplates)) {
         categoryTemplates.forEach(template => {
@@ -253,40 +260,6 @@ export function computeCanonicalFacets(
             }
         });
     }
-
-    facetRows.forEach(row => {
-        if (!row.attributes || typeof row.attributes !== 'object') return;
-
-        Object.entries(row.attributes).forEach(([rawKey, val]) => {
-            const trimmedKey = String(rawKey).trim();
-            if (!trimmedKey) return;
-
-            const normKey = trimmedKey.toLowerCase();
-            if (!keyGroups.has(normKey)) {
-                keyGroups.set(normKey, {
-                    keyVariants: new Map<string, number>(),
-                    values: new Map<string, Map<string, number>>()
-                });
-            }
-
-            const group = keyGroups.get(normKey)!;
-            group.keyVariants.set(trimmedKey, (group.keyVariants.get(trimmedKey) || 0) + 1);
-
-            const vals = Array.isArray(val) ? val : [val];
-            vals.forEach(v => {
-                if (v == null) return;
-                const trimmedVal = String(v).trim();
-                if (!trimmedVal) return;
-
-                const normVal = trimmedVal.toLowerCase();
-                if (!group.values.has(normVal)) {
-                    group.values.set(normVal, new Map<string, number>());
-                }
-                const valCasingMap = group.values.get(normVal)!;
-                valCasingMap.set(trimmedVal, (valCasingMap.get(trimmedVal) || 0) + 1);
-            });
-        });
-    });
 
     const facets: Record<string, string[]> = {};
 
@@ -343,4 +316,89 @@ export function computeCanonicalFacets(
     }
 
     return facets;
+}
+
+/**
+ * Computes canonical search facets from PostgreSQL-aggregated `(attrKey, attrVal, count)`
+ * tuples (H1) — avoids transferring full product JSONB payloads into Node.js RAM.
+ */
+export function computeCanonicalFacetsFromAggregates(
+    aggregateRows: SqlAttributeFacetRow[],
+    categoryTemplates?: (string[] | null | undefined)[]
+): Record<string, string[]> {
+    const keyGroups = new Map<string, FacetKeyGroup>();
+
+    for (const row of aggregateRows) {
+        const trimmedKey = String(row.attrKey ?? '').trim();
+        const trimmedVal = String(row.attrVal ?? '').trim();
+        const weight = Math.max(1, Number(row.count) || 1);
+        if (!trimmedKey || !trimmedVal) continue;
+
+        const normKey = trimmedKey.toLowerCase();
+        if (!keyGroups.has(normKey)) {
+            keyGroups.set(normKey, {
+                keyVariants: new Map<string, number>(),
+                values: new Map<string, Map<string, number>>()
+            });
+        }
+
+        const group = keyGroups.get(normKey)!;
+        group.keyVariants.set(trimmedKey, (group.keyVariants.get(trimmedKey) || 0) + weight);
+
+        const normVal = trimmedVal.toLowerCase();
+        if (!group.values.has(normVal)) {
+            group.values.set(normVal, new Map<string, number>());
+        }
+        const valCasingMap = group.values.get(normVal)!;
+        valCasingMap.set(trimmedVal, (valCasingMap.get(trimmedVal) || 0) + weight);
+    }
+
+    return finalizeCanonicalFacets(keyGroups, categoryTemplates);
+}
+
+/**
+ * Computes canonical search facets from raw product rows (kept for backwards compatibility).
+ * Prevents typos or lower-frequency variations from replacing established canonical casings.
+ */
+export function computeCanonicalFacets(
+    facetRows: any[], 
+    categoryTemplates?: (string[] | null | undefined)[]
+): Record<string, string[]> {
+    const keyGroups = new Map<string, FacetKeyGroup>();
+
+    facetRows.forEach(row => {
+        if (!row.attributes || typeof row.attributes !== 'object') return;
+
+        Object.entries(row.attributes).forEach(([rawKey, val]) => {
+            const trimmedKey = String(rawKey).trim();
+            if (!trimmedKey) return;
+
+            const normKey = trimmedKey.toLowerCase();
+            if (!keyGroups.has(normKey)) {
+                keyGroups.set(normKey, {
+                    keyVariants: new Map<string, number>(),
+                    values: new Map<string, Map<string, number>>()
+                });
+            }
+
+            const group = keyGroups.get(normKey)!;
+            group.keyVariants.set(trimmedKey, (group.keyVariants.get(trimmedKey) || 0) + 1);
+
+            const vals = Array.isArray(val) ? val : [val];
+            vals.forEach(v => {
+                if (v == null) return;
+                const trimmedVal = String(v).trim();
+                if (!trimmedVal) return;
+
+                const normVal = trimmedVal.toLowerCase();
+                if (!group.values.has(normVal)) {
+                    group.values.set(normVal, new Map<string, number>());
+                }
+                const valCasingMap = group.values.get(normVal)!;
+                valCasingMap.set(trimmedVal, (valCasingMap.get(trimmedVal) || 0) + 1);
+            });
+        });
+    });
+
+    return finalizeCanonicalFacets(keyGroups, categoryTemplates);
 }

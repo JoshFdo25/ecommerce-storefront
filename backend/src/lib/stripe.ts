@@ -15,6 +15,7 @@ export const SUPPORTED_STRIPE_CURRENCIES = {
     cad: { code: 'cad', minMinorUnits: 50 },
     aud: { code: 'aud', minMinorUnits: 50 },
     sgd: { code: 'sgd', minMinorUnits: 50 },
+    lkr: { code: 'lkr', minMinorUnits: 500 },
 } as const;
 
 /**

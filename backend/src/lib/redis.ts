@@ -71,3 +71,20 @@ export async function releaseRedisLock(key: string, token: string): Promise<void
         });
     }
 }
+
+let redisClosed = false;
+
+/**
+ * Gracefully closes the shared Redis connection during process shutdown (Final L2).
+ * Falls back to `disconnect()` if `quit()` fails or the socket is degraded.
+ */
+export async function closeRedisClient(): Promise<void> {
+    if (redisClosed) return;
+    redisClosed = true;
+    if (redisClient.status === 'end') return;
+    try {
+        await redisClient.quit();
+    } catch {
+        redisClient.disconnect();
+    }
+}

@@ -1,4 +1,4 @@
-import { pgTable, pgEnum, uuid, varchar, text, boolean, timestamp, integer, bigint, jsonb, unique, customType, index } from "drizzle-orm/pg-core";
+import { pgTable, pgEnum, uuid, varchar, text, boolean, timestamp, integer, bigint, jsonb, unique, customType, index, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { relations } from "drizzle-orm";
 
 export const staffRoleEnum = pgEnum('staff_role', ['manager', 'admin']);
@@ -56,10 +56,12 @@ export const categories = pgTable('categories', {
     id: uuid('id').primaryKey().defaultRandom(),
     name: varchar('name', { length: 100 }).notNull(),
     slug: varchar('slug', { length: 100 }).unique().notNull(),
-    parentId: uuid('parent_id'),
+    parentId: uuid('parent_id').references((): AnyPgColumn => categories.id, { onDelete: 'set null' }),
     imageUrl: varchar('image_url', { length: 255 }),
     attributeTemplate: jsonb('attribute_template').default([])
-});
+}, (t) => ({
+    parentIdIdx: index('idx_categories_parent_id').on(t.parentId),
+}));
 
 export const products = pgTable('products', {
     id: uuid('id').primaryKey().defaultRandom(),
@@ -71,6 +73,7 @@ export const products = pgTable('products', {
     stockQuantity: integer('stock_quantity').default(0).notNull(), // Must be >= 0
     maxPerOrder: integer('max_per_order'),
     attributes: jsonb('attributes'),
+    attributesNormalized: jsonb('attributes_normalized'),
     images: jsonb('images'),
     isActive: boolean('is_active').default(true),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
@@ -78,10 +81,10 @@ export const products = pgTable('products', {
 }, (t) => ({
     categoryIdIdx: index('products_category_id_idx').on(t.categoryId),
     searchVectorIdx: index('search_vector_idx').using('gin', t.searchVector),
-    nameTrgmIdx: index('name_trgm_idx').using('gin', t.name), // Requires manual gin_trgm_ops
-    priceIdIdx: index('price_id_idx').on(t.price, t.id),
-    createdAtIdIdx: index('created_at_id_idx').on(t.createdAt, t.id),
-    attributesIdx: index('attributes_idx').using('gin', t.attributes), // Requires manual jsonb_path_ops
+    nameTrgmIdx: index('name_trgm_idx').using('gin', t.name), // Uses gin_trgm_ops in SQL migration
+    // Active-catalog partial composite indexes (idx_products_active_newest, idx_products_active_cat_newest,
+    // idx_products_active_price_id) are maintained via SQL migrations 0017 & 0019.
+    attributesNormalizedIdx: index('idx_products_attributes_normalized').using('gin', t.attributesNormalized), // Uses jsonb_path_ops in SQL migration 0016
 }));
 
 export const cartItems = pgTable('cart_items', {
@@ -111,7 +114,8 @@ export const orders = pgTable('orders', {
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
-    customerIdIdx: index('idx_orders_customer_id').on(t.customerId),
+    customerCreatedAtIdx: index('idx_orders_customer_created_at').on(t.customerId, t.createdAt),
+    createdAtDescIdx: index('idx_orders_created_at_desc').on(t.createdAt),
     paymentStatusIdx: index('idx_orders_payment_status').on(t.paymentStatus),
 }));
 
@@ -133,7 +137,9 @@ export const stripeEvents = pgTable('stripe_events', {
     type: varchar('type', { length: 255 }),
     status: varchar('status', { length: 255 }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow(),
-});
+}, (t) => ({
+    createdAtIdx: index('idx_stripe_events_created_at').on(t.createdAt),
+}));
 
 export const inventoryReservations = pgTable('inventory_reservations', {
     id: uuid('id').primaryKey().defaultRandom(),
@@ -163,8 +169,8 @@ export const staffAuditLogs = pgTable('staff_audit_logs', {
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
     createdAtIdx: index('idx_staff_audit_logs_created_at').on(t.createdAt),
-    actorStaffIdIdx: index('idx_staff_audit_logs_actor_staff_id').on(t.actorStaffId),
-    actionIdx: index('idx_staff_audit_logs_action').on(t.action),
+    actorCreatedAtIdx: index('idx_staff_audit_logs_actor_created_at').on(t.actorStaffId, t.createdAt),
+    actionCreatedAtIdx: index('idx_staff_audit_logs_action_created_at').on(t.action, t.createdAt),
 }));
 
 // Relations for relational queries

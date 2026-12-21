@@ -1,13 +1,13 @@
 import { Request, Response } from 'express';
 import crypto from 'crypto';
 import { db } from '../db';
-import { customers, staffUsers, orders, staffAuditLogs } from '../db/schema';
+import { customers, customerProfiles, staffUsers, orders, staffAuditLogs } from '../db/schema';
 import { eq, sql, desc, and, or, inArray, isNotNull } from 'drizzle-orm';
 import { redisClient, acquireRedisLock, releaseRedisLock } from '../lib/redis';
 import { sendEmail, EmailDeliveryError } from '../lib/email';
 import { revokeAllCustomerSessions, revokeAllStaffSessions } from '../lib/sessions';
 import { recordStaffAuditLog } from '../lib/audit';
-import { withStaffTransaction } from '../db/utils';
+import { withStaffTransaction, aggregateStockByProduct, restoreProductStockBatch } from '../db/utils';
 import {
     getStripeClient,
     cancelPaymentIntentSafely,
@@ -60,17 +60,15 @@ export const getAnalytics = async (req: Request, res: Response) => {
         }
 
         // Only count genuinely paid orders & net retained revenue (excludes unpaid/abandoned
-        // 'pending' orders, fully refunded orders, and lost chargebacks) (C7).
+        // 'pending' orders, fully refunded orders, and lost chargebacks) (C7, R2 M3).
+        // Filtering in WHERE with COUNT(*) enables a pure Index-Only Scan on idx_orders_revenue_analytics.
         const result = await withStaffTransaction(staffId, async (tx) => {
             return await tx.execute(sql`
                 SELECT
-                    COUNT(id) FILTER (WHERE payment_status IN ('paid', 'partially_refunded')) AS total_orders,
-                    COALESCE(
-                        SUM(GREATEST(total_amount - refunded_amount, 0))
-                        FILTER (WHERE payment_status IN ('paid', 'partially_refunded')),
-                        0
-                    ) AS total_revenue
+                    COUNT(*) AS total_orders,
+                    COALESCE(SUM(GREATEST(total_amount - refunded_amount, 0)), 0) AS total_revenue
                 FROM orders
+                WHERE payment_status IN ('paid', 'partially_refunded')
             `);
         });
 
@@ -456,21 +454,10 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
                     RETURNING product_id, quantity
                 `);
 
-                const restoreByProduct = new Map<string, number>();
-                for (const row of released.rows as Array<{ product_id: string; quantity: number }>) {
-                    const qty = Number(row.quantity);
-                    if (qty > 0) {
-                        restoreByProduct.set(row.product_id, (restoreByProduct.get(row.product_id) || 0) + qty);
-                        totalRestocked += qty;
-                    }
-                }
-                for (const productId of Array.from(restoreByProduct.keys()).sort()) {
-                    await tx.execute(sql`
-                        UPDATE products
-                        SET stock_quantity = stock_quantity + ${restoreByProduct.get(productId)!}
-                        WHERE id = ${productId}::uuid
-                    `);
-                }
+                const restoreByProduct = aggregateStockByProduct(
+                    released.rows as Array<{ product_id: string; quantity: number }>
+                );
+                totalRestocked += await restoreProductStockBatch(tx, restoreByProduct);
             }
 
             const [updated] = await tx.update(orders)
@@ -672,21 +659,10 @@ export const refundOrder = async (req: Request, res: Response) => {
                           AND status IN ('reserved', 'sold')
                         RETURNING product_id, quantity
                     `);
-                    const restoreByProduct = new Map<string, number>();
-                    for (const row of released.rows as Array<{ product_id: string; quantity: number }>) {
-                        const qty = Number(row.quantity);
-                        if (qty > 0) {
-                            restoreByProduct.set(row.product_id, (restoreByProduct.get(row.product_id) || 0) + qty);
-                            totalRestocked += qty;
-                        }
-                    }
-                    for (const productId of Array.from(restoreByProduct.keys()).sort()) {
-                        await tx.execute(sql`
-                            UPDATE products
-                            SET stock_quantity = stock_quantity + ${restoreByProduct.get(productId)!}
-                            WHERE id = ${productId}::uuid
-                        `);
-                    }
+                    const restoreByProduct = aggregateStockByProduct(
+                        released.rows as Array<{ product_id: string; quantity: number }>
+                    );
+                    totalRestocked += await restoreProductStockBatch(tx, restoreByProduct);
                 }
 
                 const [updated] = await tx.update(orders)
@@ -743,6 +719,10 @@ export const refundOrder = async (req: Request, res: Response) => {
     }
 };
 
+function escapeSqlLikePattern(value: string): string {
+    return value.replace(/[\\%_]/g, '\\$&');
+}
+
 export const getCustomers = async (req: Request, res: Response) => {
     try {
         const staffId = req.staff?.id;
@@ -750,19 +730,97 @@ export const getCustomers = async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'Staff authentication required' });
         }
 
-        const customerList = await withStaffTransaction(staffId, async (tx) => {
-            return await tx.query.customers.findMany({
-                where: eq(customers.isDeleted, false),
-                columns: {
-                    passwordHash: false,
-                },
-                with: {
-                    profile: true
-                },
-                orderBy: [desc(customers.createdAt)]
-            });
+        const hasPaginationParams =
+            req.query.page !== undefined ||
+            req.query.limit !== undefined ||
+            req.query.search !== undefined;
+        const rawPage = Number(req.query.page ?? 1);
+        const rawLimit = Number(req.query.limit ?? 25);
+        const page = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
+        const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 25;
+        const offset = (page - 1) * limit;
+        const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+
+        const conditions = [eq(customers.isDeleted, false)];
+        if (search) {
+            const pattern = `%${escapeSqlLikePattern(search)}%`;
+            conditions.push(
+                sql`(
+                    ${customers.email} ILIKE ${pattern} ESCAPE '\\'
+                    OR ${customerProfiles.firstName} ILIKE ${pattern} ESCAPE '\\'
+                    OR ${customerProfiles.lastName} ILIKE ${pattern} ESCAPE '\\'
+                    OR (COALESCE(${customerProfiles.firstName}, '') || ' ' || COALESCE(${customerProfiles.lastName}, '')) ILIKE ${pattern} ESCAPE '\\'
+                    OR ${customerProfiles.phone} ILIKE ${pattern} ESCAPE '\\'
+                )`
+            );
+        }
+        const whereClause = and(...conditions);
+
+        const { rows, total } = await withStaffTransaction(staffId, async (tx) => {
+            const customerRows = await tx
+                .select({
+                    id: customers.id,
+                    email: customers.email,
+                    isActive: customers.isActive,
+                    isDeleted: customers.isDeleted,
+                    createdAt: customers.createdAt,
+                    updatedAt: customers.updatedAt,
+                    profileId: customerProfiles.id,
+                    profileFirstName: customerProfiles.firstName,
+                    profileLastName: customerProfiles.lastName,
+                    profilePhone: customerProfiles.phone,
+                    profileAvatarUrl: customerProfiles.avatarUrl,
+                })
+                .from(customers)
+                .leftJoin(customerProfiles, eq(customerProfiles.customerId, customers.id))
+                .where(whereClause)
+                .orderBy(desc(customers.createdAt), desc(customers.id))
+                .limit(hasPaginationParams ? limit : 50)
+                .offset(hasPaginationParams ? offset : 0);
+
+            const [countRes] = search
+                ? await tx
+                    .select({ count: sql<number>`cast(count(*) as integer)` })
+                    .from(customers)
+                    .leftJoin(customerProfiles, eq(customerProfiles.customerId, customers.id))
+                    .where(whereClause)
+                : await tx
+                    .select({ count: sql<number>`cast(count(*) as integer)` })
+                    .from(customers)
+                    .where(eq(customers.isDeleted, false));
+
+            return { rows: customerRows, total: Number(countRes?.count || 0) };
         });
-        return res.json(customerList);
+
+        const formattedCustomers = rows.map((row: any) => ({
+            id: row.id,
+            email: row.email,
+            isActive: row.isActive,
+            isDeleted: row.isDeleted,
+            createdAt: row.createdAt,
+            updatedAt: row.updatedAt,
+            profile: row.profileId
+                ? {
+                    id: row.profileId,
+                    firstName: row.profileFirstName,
+                    lastName: row.profileLastName,
+                    phone: row.profilePhone,
+                    avatarUrl: row.profileAvatarUrl,
+                }
+                : null,
+        }));
+
+        if (hasPaginationParams) {
+            return res.json({
+                customers: formattedCustomers,
+                total,
+                page,
+                limit,
+                totalPages: Math.max(1, Math.ceil(total / limit)),
+            });
+        }
+
+        return res.json(formattedCustomers);
     } catch (error) {
         console.error('Get Customers Error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
@@ -776,7 +834,10 @@ export const deleteCustomer = async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'Staff authentication required' });
         }
 
-        const id = String(req.params.id);
+        const id = String(req.params.id || '').trim();
+        if (!UUID_REGEX.test(id)) {
+            return res.status(400).json({ error: 'Invalid customer ID format' });
+        }
 
         const [deletedCustomer] = await withStaffTransaction(staffId, async (tx) => {
             return await tx.update(customers)
@@ -905,7 +966,8 @@ export const getMembers = async (req: Request, res: Response) => {
                     createdAt: staffUsers.createdAt
                 })
                 .from(staffUsers)
-                .orderBy(desc(staffUsers.createdAt));
+                .orderBy(desc(staffUsers.createdAt))
+                .limit(200);
         });
 
         return res.json(members);
@@ -917,10 +979,13 @@ export const getMembers = async (req: Request, res: Response) => {
 
 export const updateMember = async (req: Request, res: Response) => {
     try {
-        const id = String(req.params.id);
+        const id = String(req.params.id || '').trim();
         const currentAdminId = req.staff?.id;
         if (!currentAdminId) {
             return res.status(401).json({ error: 'Staff authentication required' });
+        }
+        if (!UUID_REGEX.test(id)) {
+            return res.status(400).json({ error: 'Invalid staff member ID format' });
         }
         const { role, permissions, isActive } = req.body;
 
@@ -1034,10 +1099,13 @@ export const updateMember = async (req: Request, res: Response) => {
 
 export const deleteMember = async (req: Request, res: Response) => {
     try {
-        const id = String(req.params.id);
+        const id = String(req.params.id || '').trim();
         const currentAdminId = req.staff?.id;
         if (!currentAdminId) {
             return res.status(401).json({ error: 'Staff authentication required' });
+        }
+        if (!UUID_REGEX.test(id)) {
+            return res.status(400).json({ error: 'Invalid staff member ID format' });
         }
 
         if (id === currentAdminId) {
@@ -1107,10 +1175,13 @@ export const deleteMember = async (req: Request, res: Response) => {
 
 export const resetMemberMfa = async (req: Request, res: Response) => {
     try {
-        const id = String(req.params.id);
+        const id = String(req.params.id || '').trim();
         const currentAdminId = req.staff?.id;
         if (!currentAdminId) {
             return res.status(401).json({ error: 'Staff authentication required' });
+        }
+        if (!UUID_REGEX.test(id)) {
+            return res.status(400).json({ error: 'Invalid staff member ID format' });
         }
 
         // Prevent admins from bypassing their own password + TOTP verification check on /staff/security
@@ -1180,6 +1251,9 @@ export const getAuditLogs = async (req: Request, res: Response) => {
         const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(1, Math.floor(rawLimit))) : 50;
         const actionFilter = typeof req.query.action === 'string' && req.query.action.trim() ? req.query.action.trim() : null;
         const actorFilter = typeof req.query.actorStaffId === 'string' && req.query.actorStaffId.trim() ? req.query.actorStaffId.trim() : null;
+        if (actorFilter && !UUID_REGEX.test(actorFilter)) {
+            return res.status(400).json({ error: 'Invalid actor staff ID format' });
+        }
 
         const logs = await withStaffTransaction(staffId, async (tx) => {
             const conditions = [];

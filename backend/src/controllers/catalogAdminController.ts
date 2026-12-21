@@ -1,18 +1,22 @@
 import { Request, Response } from 'express';
+import crypto from 'crypto';
 import { categories, products } from '../db/schema';
 import { eq, sql, and, desc, asc } from 'drizzle-orm';
-import { createClient } from '@supabase/supabase-js';
 import sharp from 'sharp';
 import DOMPurify from 'isomorphic-dompurify';
 import { z } from 'zod';
 import { withStaffTransaction } from '../db/utils';
 import { bumpCatalogVersion, triggerFrontendRevalidation } from '../lib/cache';
+import {
+    supabaseAdmin as supabase,
+    extractStorageObjectPath,
+    removeStorageObjectsSafely,
+} from '../lib/supabase';
 import { canonicalizeProductAttributes, toSmartTitleCase } from '../utils/attributeUtils';
-const supabaseUrl = process.env.SUPABASE_URL!;
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
-const supabase = createClient(supabaseUrl, supabaseKey);
 
 // --- Category CRUD ---
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const CategorySchema = z.object({
     name: z.string().min(1),
@@ -43,8 +47,9 @@ export const createCategory = async (req: Request, res: Response) => {
         
         return res.status(201).json(category);
     } catch (error: any) {
-        if (error instanceof z.ZodError) return res.status(400).json({ error: error.errors });
+        if (error instanceof z.ZodError) return res.status(400).json({ error: error.issues });
         if (error.code === '23505') return res.status(409).json({ error: 'Slug must be unique' });
+        if (error.code === '23503') return res.status(400).json({ error: 'Parent category not found' });
         console.error('Create category error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
@@ -57,8 +62,14 @@ export const updateCategory = async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'Staff authentication required' });
         }
 
-        const id = String(req.params.id);
+        const id = String(req.params.id || '').trim();
+        if (!UUID_REGEX.test(id)) {
+            return res.status(400).json({ error: 'Invalid category ID format' });
+        }
         const validatedData = CategorySchema.partial().parse(req.body);
+        if (validatedData.parentId && validatedData.parentId === id) {
+            return res.status(400).json({ error: 'A category cannot be its own parent' });
+        }
         if (validatedData.attributeTemplate) {
             validatedData.attributeTemplate = validatedData.attributeTemplate
                 .map(k => toSmartTitleCase(k.trim()))
@@ -79,7 +90,9 @@ export const updateCategory = async (req: Request, res: Response) => {
 
         return res.json(category);
     } catch (error: any) {
-        if (error instanceof z.ZodError) return res.status(400).json({ error: error.errors });
+        if (error instanceof z.ZodError) return res.status(400).json({ error: error.issues });
+        if (error.code === '23503') return res.status(400).json({ error: 'Parent category not found' });
+        if (error.code === '23514') return res.status(400).json({ error: 'A category cannot be its own parent' });
         console.error('Update category error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
@@ -92,7 +105,10 @@ export const deleteCategory = async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'Staff authentication required' });
         }
 
-        const id = String(req.params.id);
+        const id = String(req.params.id || '').trim();
+        if (!UUID_REGEX.test(id)) {
+            return res.status(400).json({ error: 'Invalid category ID format' });
+        }
 
         const txResult = await withStaffTransaction(staffId, async (tx) => {
             // 1. FK Safety Check
@@ -114,11 +130,9 @@ export const deleteCategory = async (req: Request, res: Response) => {
         }
 
         if (txResult.category.imageUrl) {
-            const urlObj = new URL(txResult.category.imageUrl);
-            const pathSegments = urlObj.pathname.split('/categories/');
-            const oldPath = pathSegments.length > 1 ? pathSegments[1] : null;
+            const oldPath = extractStorageObjectPath(txResult.category.imageUrl, 'categories');
             if (oldPath) {
-                await supabase.storage.from('categories').remove([oldPath]);
+                await removeStorageObjectsSafely('categories', [oldPath]);
             }
         }
         
@@ -146,29 +160,80 @@ const ProductSchema = z.object({
     existingImages: z.string().optional(), // JSON string array for PUT order mapping
 });
 
-const processImage = async (buffer: Buffer, originalName: string, id: string) => {
+class CatalogInputError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = 'CatalogInputError';
+    }
+}
+
+function escapeSqlLikePattern(value: string): string {
+    return value.replace(/[\\%_]/g, '\\$&');
+}
+
+function parseJsonField<T>(raw: string | undefined, fieldName: string): T | undefined {
+    if (raw === undefined || raw === '') return undefined;
+    try {
+        return JSON.parse(raw) as T;
+    } catch {
+        throw new CatalogInputError(`Invalid JSON in field "${fieldName}"`);
+    }
+}
+
+function extractProductStoragePath(url: string): string | null {
+    try {
+        const urlObj = new URL(url);
+        const segments = urlObj.pathname.split('/products/');
+        return segments.length > 1 && segments[1] ? segments[1] : null;
+    } catch {
+        return null;
+    }
+}
+
+async function cleanupProductStoragePaths(paths: string[]): Promise<void> {
+    if (paths.length === 0) return;
+    try {
+        const { error } = await supabase.storage.from('products').remove(paths);
+        if (error) {
+            console.error('[CatalogAdmin] Failed to cleanup product storage paths:', error.message);
+        }
+    } catch (err) {
+        console.error('[CatalogAdmin] Unexpected error cleaning up product storage paths:', err);
+    }
+}
+
+const processImage = async (
+    buffer: Buffer,
+    originalName: string,
+    productId: string,
+    uploadedPathsTracker: string[]
+): Promise<string> => {
     // Dynamic import for ESM file-type
     const { fileTypeFromBuffer } = await import('file-type');
     const type = await fileTypeFromBuffer(buffer);
-    if (!type || !type.mime.startsWith('image/')) throw new Error(`Invalid file type: ${originalName}`);
+    if (!type || !type.mime.startsWith('image/')) {
+        throw new CatalogInputError(`Invalid file type: ${originalName}`);
+    }
 
     const processedBuffer = await sharp(buffer)
         .resize(1000, 1000, { fit: 'inside', withoutEnlargement: true })
         .webp({ quality: 85 })
         .toBuffer();
 
-    const fileName = `${id}/${Date.now()}-${Math.random().toString(36).substring(7)}.webp`;
+    const fileName = `${productId}/${Date.now()}-${Math.random().toString(36).substring(7)}.webp`;
     const { error } = await supabase.storage.from('products').upload(fileName, processedBuffer, {
         contentType: 'image/webp',
         upsert: false
     });
 
     if (error) throw new Error(`Upload failed: ${error.message}`);
+    uploadedPathsTracker.push(fileName);
     const { data: { publicUrl } } = supabase.storage.from('products').getPublicUrl(fileName);
     return publicUrl;
 };
 
 export const createProduct = async (req: Request, res: Response) => {
+    const uploadedPaths: string[] = [];
     try {
         const staffId = req.staff?.id;
         if (!staffId) {
@@ -178,116 +243,178 @@ export const createProduct = async (req: Request, res: Response) => {
         const validatedData = ProductSchema.parse(req.body);
         const { existingImages, attributes, description, ...productData } = validatedData;
 
-        // XSS sanitization & Attribute Canonicalization
+        // 1. Sanitize, parse, and canonicalize attributes strictly OUTSIDE DB transactions (H1)
         const safeDescription = description ? DOMPurify.sanitize(description) : null;
-        const parsedAttributes = attributes ? JSON.parse(attributes) : null;
-        const canonicalAttributes = parsedAttributes 
-            ? await canonicalizeProductAttributes(parsedAttributes, productData.categoryId) 
+        const parsedAttributes = parseJsonField<Record<string, unknown>>(attributes, 'attributes') ?? null;
+        const canonicalAttributes = parsedAttributes
+            ? await canonicalizeProductAttributes(parsedAttributes, productData.categoryId)
             : null;
 
-        const result = await withStaffTransaction(staffId, async (tx) => {
-            const [newProduct] = await tx.insert(products).values({
+        // 2. Pre-generate product UUID and transcode/upload images strictly OUTSIDE DB transactions (H1)
+        const preGeneratedProductId = crypto.randomUUID();
+        const files = req.files as Express.Multer.File[] | undefined;
+        const imageUrls = files && files.length > 0
+            ? await Promise.all(files.map((f) => processImage(f.buffer, f.originalname, preGeneratedProductId, uploadedPaths)))
+            : [];
+
+        // 3. Persist product in a tight millisecond-only DB transaction (0 external I/O inside tx)
+        const newProduct = await withStaffTransaction(staffId, async (tx) => {
+            const [inserted] = await tx.insert(products).values({
+                id: preGeneratedProductId,
                 ...productData,
                 description: safeDescription,
                 attributes: canonicalAttributes,
-                images: []
+                images: imageUrls
             }).returning();
 
-            const files = req.files as Express.Multer.File[];
-            let imageUrls: string[] = [];
-
-            if (files && files.length > 0) {
-                imageUrls = await Promise.all(files.map(f => processImage(f.buffer, f.originalname, newProduct.id)));
-                await tx.update(products).set({ images: imageUrls }).where(eq(products.id, newProduct.id));
-            }
-
-            return { ...newProduct, images: imageUrls };
+            return inserted;
         });
 
         await bumpCatalogVersion();
         triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
 
-        return res.status(201).json(result);
+        return res.status(201).json(newProduct);
     } catch (error: any) {
-        if (error instanceof z.ZodError) return res.status(400).json({ error: error.errors });
-        if (error.code === '23505') return res.status(409).json({ error: 'Slug must be unique' });
+        // Roll back any newly uploaded Storage files so failed creates never leak orphan objects
+        await cleanupProductStoragePaths(uploadedPaths);
+
+        if (error instanceof z.ZodError) return res.status(400).json({ error: error.issues });
+        if (error instanceof CatalogInputError) return res.status(400).json({ error: error.message });
+        if (error?.code === '23505' || error?.cause?.code === '23505') {
+            return res.status(409).json({ error: 'Slug must be unique' });
+        }
+        if (error?.code === '23503' || error?.cause?.code === '23503') {
+            return res.status(400).json({ error: 'Category not found' });
+        }
         console.error('Create product error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
 };
 
 export const updateProduct = async (req: Request, res: Response) => {
+    const newlyUploadedPaths: string[] = [];
     try {
         const staffId = req.staff?.id;
         if (!staffId) {
             return res.status(401).json({ error: 'Staff authentication required' });
         }
 
-        const id = String(req.params.id);
+        const id = String(req.params.id || '').trim();
+        if (!UUID_REGEX.test(id)) {
+            return res.status(400).json({ error: 'Invalid product ID format' });
+        }
         const validatedData = ProductSchema.partial().parse(req.body);
         const { existingImages, attributes, description, ...productData } = validatedData;
 
-        const safeDescription = description ? DOMPurify.sanitize(description) : undefined;
-        const parsedAttributes = attributes ? JSON.parse(attributes) : undefined;
+        const safeDescription = description !== undefined ? DOMPurify.sanitize(description) : undefined;
+        const parsedAttributes = parseJsonField<Record<string, unknown>>(attributes, 'attributes');
+        const parsedExistingImages = parseJsonField<unknown>(existingImages, 'existingImages');
+        if (parsedExistingImages !== undefined && !Array.isArray(parsedExistingImages)) {
+            throw new CatalogInputError('Field "existingImages" must be a JSON array');
+        }
 
-        const txResult = await withStaffTransaction(staffId, async (tx) => {
-            const [oldProduct] = await tx.select().from(products).where(eq(products.id, id));
-            if (!oldProduct) return { notFound: true as const };
+        // 1. Fast read-only check under staff RLS so 404 exits before any CPU/Storage work (H1)
+        const existingProduct = await withStaffTransaction(staffId, async (tx) => {
+            const [row] = await tx
+                .select({
+                    id: products.id,
+                    categoryId: products.categoryId,
+                    images: products.images,
+                })
+                .from(products)
+                .where(eq(products.id, id))
+                .limit(1);
+            return row || null;
+        });
 
-            const oldImageUrls: string[] = Array.isArray(oldProduct.images) ? oldProduct.images : [];
-            const requestedExistingUrls: string[] = existingImages ? JSON.parse(existingImages) : [];
+        if (!existingProduct) {
+            return res.status(404).json({ error: 'Product not found' });
+        }
 
-            // 1. Cleanup orphaned images in bucket
-            const urlsToDelete = oldImageUrls.filter(url => !requestedExistingUrls.includes(url));
-            if (urlsToDelete.length > 0) {
-                const pathsToDelete = urlsToDelete.map(url => {
-                    const urlObj = new URL(url);
-                    const segments = urlObj.pathname.split('/products/');
-                    return segments.length > 1 ? segments[1] : null;
-                }).filter(Boolean) as string[];
+        // 2. Canonicalize attributes strictly OUTSIDE any DB transaction (prevents nested pool checkout deadlock — H1)
+        let canonicalAttributes: Record<string, string[]> | null | undefined = undefined;
+        if (parsedAttributes !== undefined) {
+            const targetCategoryId = productData.categoryId !== undefined ? productData.categoryId : existingProduct.categoryId;
+            canonicalAttributes = await canonicalizeProductAttributes(parsedAttributes, targetCategoryId);
+        }
 
-                if (pathsToDelete.length > 0) {
-                    await supabase.storage.from('products').remove(pathsToDelete);
-                }
-            }
+        // 3. Transcode and upload new files strictly OUTSIDE any DB transaction (H1)
+        const files = req.files as Express.Multer.File[] | undefined;
+        const newImageUrls = files && files.length > 0
+            ? await Promise.all(files.map((f) => processImage(f.buffer, f.originalname, id, newlyUploadedPaths)))
+            : [];
 
-            // 2. Upload new files
-            const files = req.files as Express.Multer.File[];
-            const newImageUrls = files && files.length > 0 
-                ? await Promise.all(files.map(f => processImage(f.buffer, f.originalname, id)))
-                : [];
+        // 4. Stitch final image order (preserving existing URLs if `existingImages` was omitted with no uploads)
+        const previousImages: string[] = Array.isArray(existingProduct.images) ? existingProduct.images : [];
+        const hasImageChange = parsedExistingImages !== undefined || newImageUrls.length > 0;
+        let finalImageOrder: string[] | undefined = undefined;
 
-            // 3. Stitch order
-            // The frontend sends `existingImages` array which may contain literal string "NEW" placeholders
-            // where the new files should be injected.
+        if (hasImageChange) {
+            const requestedExistingUrls: string[] =
+                parsedExistingImages !== undefined
+                    ? parsedExistingImages.map((u) => String(u))
+                    : previousImages;
+
             let fileIndex = 0;
-            const finalImageOrder = requestedExistingUrls.map(urlOrMarker => {
-                if (urlOrMarker === 'NEW_IMAGE_MARKER' && fileIndex < newImageUrls.length) {
-                    return newImageUrls[fileIndex++];
-                }
-                return urlOrMarker;
-            }).filter(url => url !== 'NEW_IMAGE_MARKER');
+            finalImageOrder = requestedExistingUrls
+                .map((urlOrMarker) => {
+                    if (urlOrMarker === 'NEW_IMAGE_MARKER' && fileIndex < newImageUrls.length) {
+                        return newImageUrls[fileIndex++]!;
+                    }
+                    return urlOrMarker;
+                })
+                .filter((url) => url !== 'NEW_IMAGE_MARKER');
 
             // Append any leftover new images if markers were fewer than files
             while (fileIndex < newImageUrls.length) {
-                finalImageOrder.push(newImageUrls[fileIndex++]);
+                finalImageOrder.push(newImageUrls[fileIndex++]!);
             }
+        }
 
-            const updatePayload: any = { ...productData };
-            if (safeDescription !== undefined) updatePayload.description = safeDescription;
-            if (parsedAttributes !== undefined) {
-                const targetCategoryId = productData.categoryId !== undefined ? productData.categoryId : oldProduct.categoryId;
-                const canonicalAttributes = await canonicalizeProductAttributes(parsedAttributes, targetCategoryId);
-                updatePayload.attributes = canonicalAttributes;
-            }
-            updatePayload.images = finalImageOrder;
+        const updatePayload: Record<string, unknown> = { ...productData };
+        if (safeDescription !== undefined) updatePayload.description = safeDescription;
+        if (canonicalAttributes !== undefined) updatePayload.attributes = canonicalAttributes;
+        if (finalImageOrder !== undefined) updatePayload.images = finalImageOrder;
 
-            const [updatedProduct] = await tx.update(products).set(updatePayload).where(eq(products.id, id)).returning();
-            return { notFound: false as const, product: updatedProduct };
+        // 5. Commit product update in a tight millisecond-only DB transaction (0 external I/O inside tx — H1)
+        const txResult = await withStaffTransaction(staffId, async (tx) => {
+            const [currentRow] = await tx
+                .select({ images: products.images })
+                .from(products)
+                .where(eq(products.id, id))
+                .limit(1);
+
+            if (!currentRow) return { notFound: true as const };
+
+            const [updatedProduct] = await tx
+                .update(products)
+                .set(updatePayload)
+                .where(eq(products.id, id))
+                .returning();
+
+            if (!updatedProduct) return { notFound: true as const };
+
+            return {
+                notFound: false as const,
+                product: updatedProduct,
+                committedOldImages: Array.isArray(currentRow.images) ? (currentRow.images as string[]) : [],
+            };
         });
 
         if (txResult.notFound) {
+            await cleanupProductStoragePaths(newlyUploadedPaths);
             return res.status(404).json({ error: 'Product not found' });
+        }
+
+        // 6. Strictly POST-COMMIT: delete removed old images from Supabase Storage (never delete before commit! — H1)
+        if (finalImageOrder !== undefined) {
+            const retainedUrls = new Set(finalImageOrder);
+            const pathsToDelete = txResult.committedOldImages
+                .filter((url) => !retainedUrls.has(url))
+                .map(extractProductStoragePath)
+                .filter((p): p is string => Boolean(p));
+
+            await cleanupProductStoragePaths(pathsToDelete);
         }
 
         await bumpCatalogVersion();
@@ -295,7 +422,17 @@ export const updateProduct = async (req: Request, res: Response) => {
 
         return res.json(txResult.product);
     } catch (error: any) {
-        if (error instanceof z.ZodError) return res.status(400).json({ error: error.errors });
+        // Roll back newly uploaded files if DB update failed; old live images remain untouched!
+        await cleanupProductStoragePaths(newlyUploadedPaths);
+
+        if (error instanceof z.ZodError) return res.status(400).json({ error: error.issues });
+        if (error instanceof CatalogInputError) return res.status(400).json({ error: error.message });
+        if (error?.code === '23505' || error?.cause?.code === '23505') {
+            return res.status(409).json({ error: 'Slug must be unique' });
+        }
+        if (error?.code === '23503' || error?.cause?.code === '23503') {
+            return res.status(400).json({ error: 'Category not found' });
+        }
         console.error('Update product error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
@@ -308,7 +445,10 @@ export const deleteProduct = async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'Staff authentication required' });
         }
 
-        const id = String(req.params.id);
+        const id = String(req.params.id || '').trim();
+        if (!UUID_REGEX.test(id)) {
+            return res.status(400).json({ error: 'Invalid product ID format' });
+        }
 
         const txResult = await withStaffTransaction(staffId, async (tx) => {
             const [oldProduct] = await tx.select().from(products).where(eq(products.id, id));
@@ -325,15 +465,11 @@ export const deleteProduct = async (req: Request, res: Response) => {
 
         // Explicitly command Supabase Storage to cleanup after transaction commits
         if (Array.isArray(txResult.oldImages) && txResult.oldImages.length > 0) {
-            const pathsToDelete = txResult.oldImages.map((url: string) => {
-                const urlObj = new URL(url);
-                const segments = urlObj.pathname.split('/products/');
-                return segments.length > 1 ? segments[1] : null;
-            }).filter(Boolean) as string[];
+            const pathsToDelete = (txResult.oldImages as string[])
+                .map(extractProductStoragePath)
+                .filter((p): p is string => Boolean(p));
 
-            if (pathsToDelete.length > 0) {
-                await supabase.storage.from('products').remove(pathsToDelete);
-            }
+            await cleanupProductStoragePaths(pathsToDelete);
         }
 
         await bumpCatalogVersion();
@@ -353,31 +489,43 @@ export const getAdminProducts = async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'Staff authentication required' });
         }
 
-        const page = parseInt(req.query.page as string) || 1;
-        const limit = parseInt(req.query.limit as string) || 10;
-        const search = req.query.search as string || '';
-        const sort = req.query.sort as string || 'createdAt';
-        const order = req.query.order as string || 'desc';
-        
+        // Clamp page (>= 1) and limit (1..100) to prevent negative offsets and unbounded table dumps (H2)
+        const rawPage = Number.parseInt(String(req.query.page ?? '1'), 10);
+        const rawLimit = Number.parseInt(String(req.query.limit ?? '10'), 10);
+        const page = Number.isFinite(rawPage) ? Math.max(1, rawPage) : 1;
+        const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, rawLimit)) : 10;
+        const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+        const sort = typeof req.query.sort === 'string' ? req.query.sort : 'createdAt';
+        const order = typeof req.query.order === 'string' ? req.query.order : 'desc';
+
         const offset = (page - 1) * limit;
 
         // Base conditions: only fetch active products
         const conditions = [eq(products.isActive, true)];
 
-        if (search.trim()) {
-            // Apply Postgres Full-Text Search
-            const formattedQuery = search.trim().split(/\s+/).join(' & ');
-            conditions.push(sql`to_tsvector('english', ${products.name} || ' ' || coalesce(${products.description}, '')) @@ to_tsquery('english', ${formattedQuery})`);
+        if (search) {
+            // Use GIN-indexed search_vector + punctuation-safe websearch_to_tsquery (prevents 42601 crashes)
+            // paired with escaped ILIKE (accelerated by name_trgm_idx for >= 3 chars) for partial/SKU matches (H2).
+            const likePattern = `%${escapeSqlLikePattern(search)}%`;
+            conditions.push(
+                sql`(
+                    ${products.searchVector} @@ websearch_to_tsquery('english', ${search})
+                    OR ${products.name} ILIKE ${likePattern} ESCAPE '\\'
+                )`
+            );
         }
 
         const whereClause = and(...conditions);
 
-        let sortColumn = products.createdAt;
-        if (sort === 'price') sortColumn = products.price;
-        else if (sort === 'name') sortColumn = products.name;
-        else if (sort === 'stockQuantity') sortColumn = products.stockQuantity;
-
         const orderFn = order === 'asc' ? asc : desc;
+        const orderByClause =
+            sort === 'price'
+                ? [orderFn(products.price), orderFn(products.id)]
+                : sort === 'name'
+                    ? [orderFn(products.name), orderFn(products.id)]
+                    : sort === 'stockQuantity'
+                        ? [orderFn(products.stockQuantity), orderFn(products.id)]
+                        : [orderFn(products.createdAt), orderFn(products.id)];
 
         const { paginatedProducts, total } = await withStaffTransaction(staffId, async (tx) => {
             const rows = await tx.select({
@@ -395,7 +543,7 @@ export const getAdminProducts = async (req: Request, res: Response) => {
             .from(products)
             .leftJoin(categories, eq(products.categoryId, categories.id))
             .where(whereClause)
-            .orderBy(orderFn(sortColumn))
+            .orderBy(...orderByClause)
             .limit(limit)
             .offset(offset);
 
@@ -405,13 +553,13 @@ export const getAdminProducts = async (req: Request, res: Response) => {
 
             return {
                 paginatedProducts: rows,
-                total: totalCountResult?.count || 0,
+                total: Number(totalCountResult?.count || 0),
             };
         });
 
         const totalPages = Math.ceil(total / limit);
 
-        return res.json({ 
+        return res.json({
             products: paginatedProducts,
             total,
             page,
@@ -430,7 +578,10 @@ export const getAdminProductById = async (req: Request, res: Response) => {
             return res.status(401).json({ error: 'Staff authentication required' });
         }
 
-        const id = String(req.params.id);
+        const id = String(req.params.id || '').trim();
+        if (!UUID_REGEX.test(id)) {
+            return res.status(400).json({ error: 'Invalid product ID format' });
+        }
         const [product] = await withStaffTransaction(staffId, async (tx) => {
             return await tx.select().from(products).where(eq(products.id, id));
         });

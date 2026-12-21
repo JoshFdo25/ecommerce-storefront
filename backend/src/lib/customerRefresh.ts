@@ -179,29 +179,36 @@ export async function executeCustomerRefreshRotation(
             return { ok: false, status: 401, error: 'Invalid or expired refresh token' };
         }
 
-        const [customer] = await db
-            .select()
+        // Single LEFT JOIN projection (R3 L3): fetches only auth + display fields (no passwordHash or shippingAddress JSONB)
+        const [customerRow] = await db
+            .select({
+                id: customers.id,
+                email: customers.email,
+                isActive: customers.isActive,
+                isDeleted: customers.isDeleted,
+                firstName: customerProfiles.firstName,
+                lastName: customerProfiles.lastName,
+                avatarUrl: customerProfiles.avatarUrl,
+            })
             .from(customers)
+            .leftJoin(customerProfiles, eq(customerProfiles.customerId, customers.id))
             .where(eq(customers.id, customerId))
             .limit(1);
 
-        if (!customer || customer.isDeleted || !customer.isActive) {
+        if (!customerRow || customerRow.isDeleted || !customerRow.isActive) {
             await revokeAllCustomerSessions(customerId, true);
             clearCustomerCookies(res);
             return { ok: false, status: 401, error: 'Customer account not found or disabled' };
         }
 
         if (incomingGuestId) {
-            await migrateGuestCartToCustomer(customer.id, incomingGuestId);
+            await migrateGuestCartToCustomer(customerRow.id, incomingGuestId);
         }
 
-        const [profile] = await db
-            .select()
-            .from(customerProfiles)
-            .where(eq(customerProfiles.customerId, customer.id))
-            .limit(1);
-
-        const newAccessToken = signCustomerAccessToken(customer);
+        const newAccessToken = signCustomerAccessToken({
+            id: customerRow.id,
+            email: customerRow.email,
+        });
         const newRefreshToken = crypto.randomBytes(40).toString('hex');
         const newHashedToken = crypto.createHash('sha256').update(newRefreshToken).digest('hex');
 
@@ -209,12 +216,12 @@ export async function executeCustomerRefreshRotation(
             accessToken: newAccessToken,
             refreshToken: newRefreshToken,
             user: {
-                id: customer.id,
+                id: customerRow.id,
                 role: 'customer',
-                email: customer.email,
-                firstName: profile?.firstName,
-                lastName: profile?.lastName,
-                avatarUrl: profile?.avatarUrl,
+                email: customerRow.email,
+                firstName: customerRow.firstName,
+                lastName: customerRow.lastName,
+                avatarUrl: customerRow.avatarUrl,
             },
         };
 
@@ -225,7 +232,7 @@ export async function executeCustomerRefreshRotation(
         );
 
         await rotateCustomerSession(
-            customer.id,
+            customerRow.id,
             hashedToken,
             newHashedToken,
             encryptedGracePayload

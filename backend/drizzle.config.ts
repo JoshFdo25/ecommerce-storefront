@@ -10,6 +10,7 @@ export default defineConfig({
   out: './drizzle',
   dialect: 'postgresql',
   dbCredentials: {
-    url: process.env.DATABASE_URL || 'postgres://postgres:password@localhost:5432/postgres',
+    // Prefer DIRECT_URL (:5432) for DDL/migrations when runtime DATABASE_URL uses Supavisor Transaction Mode (:6543)
+    url: process.env.DIRECT_URL || process.env.DATABASE_URL || 'postgres://postgres:password@localhost:5432/postgres',
   },
 });

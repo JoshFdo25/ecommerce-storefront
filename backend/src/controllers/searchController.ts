@@ -1,10 +1,11 @@
 import { Request, Response, NextFunction } from 'express';
-import { db } from '../db';
+import { DB_POOL_MAX, DB_CONNECTION_TIMEOUT_MS } from '../db';
+import { withSingleConnection } from '../db/utils';
 import { products, categories } from '../db/schema';
 import { eq, sql, and, desc, asc, inArray } from 'drizzle-orm';
 import { redisClient } from '../lib/redis';
-import { getCatalogVersion } from '../lib/cache';
-import { computeCanonicalFacets } from '../utils/attributeUtils';
+import { getCatalogVersion, getCachedCategories } from '../lib/cache';
+import { computeCanonicalFacetsFromAggregates, type SqlAttributeFacetRow } from '../utils/attributeUtils';
 
 // Atomic fixed-window rate limiter + piggybacked catalog_version read in a single TLS round-trip.
 // Sets EXPIRE only when the window key is first created (or missing TTL), avoiding sliding-window resets.
@@ -24,6 +25,89 @@ if not version then
 end
 return { current, version }
 `;
+
+const FACETS_CACHE_TTL_SECONDS = 300; // 5 minutes (instantly invalidated by catalog_version bump)
+
+interface CachedFacetBundle {
+    facets?: Record<string, string[]>;
+    categoryFacets?: Array<{ id: string; name: string; slug: string; count: number }>;
+    priceRange?: { min: number; max: number };
+}
+
+// Bulkhead isolation for uncached search DB queries (C1):
+// Reserve at least 40% of pg.Pool (minimum 1 slot when DB_POOL_MAX > 1) for checkout,
+// auth, cart, and Stripe webhooks so search cache stampedes cannot starve revenue paths.
+const MAX_CONCURRENT_SEARCH_DB = Math.max(
+    1,
+    Math.min(Math.max(1, DB_POOL_MAX - 1), Math.floor(DB_POOL_MAX * 0.6))
+);
+
+class SearchPoolBusyError extends Error {
+    constructor() {
+        super('Search database concurrency budget temporarily saturated');
+        this.name = 'SearchPoolBusyError';
+    }
+}
+
+let activeSearchDbQueries = 0;
+const searchDbWaitQueue: Array<{
+    resolve: () => void;
+    reject: (err: Error) => void;
+    timer: NodeJS.Timeout;
+}> = [];
+
+async function withSearchDbSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (activeSearchDbQueries >= MAX_CONCURRENT_SEARCH_DB) {
+        await new Promise<void>((resolve, reject) => {
+            const waiter = {
+                resolve: () => {
+                    clearTimeout(waiter.timer);
+                    resolve();
+                },
+                reject: (err: Error) => {
+                    clearTimeout(waiter.timer);
+                    reject(err);
+                },
+                timer: setTimeout(() => {
+                    const idx = searchDbWaitQueue.indexOf(waiter);
+                    if (idx !== -1) searchDbWaitQueue.splice(idx, 1);
+                    reject(new SearchPoolBusyError());
+                }, DB_CONNECTION_TIMEOUT_MS),
+            };
+            waiter.timer.unref();
+            searchDbWaitQueue.push(waiter);
+        });
+    }
+
+    activeSearchDbQueries += 1;
+    try {
+        return await fn();
+    } finally {
+        activeSearchDbQueries -= 1;
+        const nextWaiter = searchDbWaitQueue.shift();
+        if (nextWaiter) {
+            nextWaiter.resolve();
+        }
+    }
+}
+
+// Single-flight deduplication map for identical uncached search keys during catalog_version stampedes (C1).
+// Stores ONLY public catalog response payloads and always cleans up in `finally`.
+const inFlightSearches = new Map<string, Promise<Record<string, any>>>();
+
+/**
+ * Builds the GIN-accelerated full-text + trigram keyword predicate (H2).
+ * Every branch (`@@` on search_vector_idx; `%`, `<%`, and `ILIKE` for >=3 chars on name_trgm_idx)
+ * is natively indexable without needing a session-scoped `set_config` round-trip.
+ */
+function buildKeywordSearchCondition(normalizedQ: string) {
+    return sql`(
+        ${products.searchVector} @@ websearch_to_tsquery('english', ${normalizedQ})
+        OR ${products.name} % ${normalizedQ}
+        OR ${normalizedQ} <% ${products.name}
+        OR ${products.name} ILIKE ${'%' + normalizedQ + '%'}
+    )`;
+}
 
 // Upstash Redis Rate Limiter Middleware (150 req / min, fixed window) with piggybacked catalog_version lookup
 export const searchRateLimiter = async (req: Request, res: Response, next: NextFunction) => {
@@ -67,349 +151,443 @@ export const searchProducts = async (req: Request, res: Response) => {
 
         // 1. Input Normalization & Security Validation
         const normalizedQ = q ? String(q).toLowerCase().trim() : '';
-        
+
         // Security: Prevent database DoS from expensive 1-2 character FTS/Trigram queries
         if (normalizedQ.length > 0 && normalizedQ.length < 3) {
             return res.json({ hits: [], totalHits: 0, totalPages: 0, currentPage: pageNum, facets: {} });
         }
 
         let normalizedAttributes = '';
+        let parsedAttributesObj: Record<string, any> | null = null;
         if (attributes) {
             try {
                 const parsedAttr = typeof attributes === 'string' ? JSON.parse(attributes) : attributes;
-                // We'll build the dynamic attribute filters in the query branching section
-                // But we can normalize it for the cache key
-                const sortedKeys = Object.keys(parsedAttr).sort();
-                const sortedAttr: Record<string, any> = {};
-                for (const k of sortedKeys) {
-                    sortedAttr[k] = parsedAttr[k];
+                if (parsedAttr && typeof parsedAttr === 'object' && !Array.isArray(parsedAttr)) {
+                    const sortedKeys = Object.keys(parsedAttr).sort();
+                    const sortedAttr: Record<string, any> = {};
+                    for (const k of sortedKeys) {
+                        sortedAttr[k] = parsedAttr[k];
+                    }
+                    parsedAttributesObj = sortedAttr;
+                    normalizedAttributes = JSON.stringify(sortedAttr);
                 }
-                normalizedAttributes = JSON.stringify(sortedAttr);
             } catch (e) {}
         }
 
         // Consume piggybacked catalog_version from rate limiter middleware (0ms extra network time)
         const catalogVersion = (req as any).catalogVersion || (await getCatalogVersion());
         const cacheKey = `search:v${catalogVersion}:q=${normalizedQ}:cat=${categoryId || ''}:slug=${categorySlug || ''}:sub=${subcategorySlug || ''}:min=${minPrice || ''}:max=${maxPrice || ''}:attr=${normalizedAttributes}:sort=${sort || ''}:limit=${limitNum}:page=${pageNum}`;
+        const facetCacheKey = `search_facets:v${catalogVersion}:q=${normalizedQ}:cat=${categoryId || ''}:slug=${categorySlug || ''}:sub=${subcategorySlug || ''}`;
 
-        // 2. Check Redis Cache
-        const cachedRes = await redisClient.get(cacheKey);
+        // 2. Check Full-Response Redis Cache (fail open if Redis is momentarily unavailable)
+        let cachedRes: string | null = null;
+        try {
+            cachedRes = await redisClient.get(cacheKey);
+        } catch (cacheReadErr) {
+            console.error('Search cache read failed (falling back to DB):', cacheReadErr);
+        }
         if (cachedRes) {
             return res.json(JSON.parse(cachedRes));
         }
 
-        // 3. Resolve Category and Subcategories for Rollup & Hierarchy Metadata
-        let currentCategoryMetadata: any = null;
-        let targetCategoryIds: string[] = [];
-        let subcategoryTarget: any = null;
+        // 3. Coalesce concurrent identical cache misses (prevents catalog_version stampede)
+        let pendingSearch = inFlightSearches.get(cacheKey);
+        if (!pendingSearch) {
+            pendingSearch = (async () => {
+                try {
+                    // 3a. Load version-cached categories (shared with GET /catalog/categories; 0 DB queries on hit)
+                    //     and check the independent facet/price-range Redis cache before touching PostgreSQL (H1).
+                    const [allCategories, cachedFacetRaw] = await Promise.all([
+                        getCachedCategories(catalogVersion).catch((err) => {
+                            console.error('Error loading cached categories:', err);
+                            return [];
+                        }),
+                        redisClient.get(facetCacheKey).catch((err) => {
+                            console.error('Facet cache read failed (falling back to SQL):', err);
+                            return null;
+                        }),
+                    ]);
 
-        if (categoryId || categorySlug) {
-            try {
-                const allCategories = await db.select({
-                    id: categories.id,
-                    name: categories.name,
-                    slug: categories.slug,
-                    parentId: categories.parentId,
-                }).from(categories);
-
-                const target = allCategories.find(c => 
-                    (categoryId && c.id === categoryId) || 
-                    (categorySlug && c.slug === categorySlug)
-                );
-
-                if (target) {
-                    const parent = target.parentId 
-                        ? allCategories.find(c => c.id === target.parentId) 
-                        : null;
-
-                    const directChildren = allCategories.filter(c => c.parentId === target.id);
-
-                    // Collect target ID and all descendant subcategory IDs (BFS queue)
-                    const collectedIds = new Set<string>([target.id]);
-                    const queue = [target.id];
-                    while (queue.length > 0) {
-                        const currentId = queue.shift()!;
-                        allCategories
-                            .filter(c => c.parentId === currentId)
-                            .forEach(c => {
-                                if (!collectedIds.has(c.id)) {
-                                    collectedIds.add(c.id);
-                                    queue.push(c.id);
-                                }
-                            });
+                    let cachedFacetBundle: CachedFacetBundle | null = null;
+                    if (cachedFacetRaw) {
+                        try {
+                            cachedFacetBundle = JSON.parse(cachedFacetRaw) as CachedFacetBundle;
+                        } catch {
+                            cachedFacetBundle = null;
+                        }
                     }
 
-                    targetCategoryIds = Array.from(collectedIds);
+                    const categoryById = new Map(allCategories.map((c) => [c.id, c]));
 
-                    if (subcategorySlug) {
-                        subcategoryTarget = allCategories.find(c => c.slug === subcategorySlug);
+                    // 3b. Resolve Category & Subcategory Hierarchy from cached categories (0 DB queries)
+                    let currentCategoryMetadata: any = null;
+                    let targetCategoryIds: string[] = [];
+                    let subcategoryTarget: (typeof allCategories)[number] | null = null;
+
+                    if ((categoryId || categorySlug) && allCategories.length > 0) {
+                        const target = allCategories.find((c) =>
+                            (categoryId && c.id === categoryId) ||
+                            (categorySlug && c.slug === categorySlug)
+                        );
+
+                        if (target) {
+                            const parent = target.parentId
+                                ? categoryById.get(target.parentId) || null
+                                : null;
+
+                            const directChildren = allCategories.filter((c) => c.parentId === target.id);
+
+                            // Collect target ID and all descendant subcategory IDs (BFS queue)
+                            const collectedIds = new Set<string>([target.id]);
+                            const queue = [target.id];
+                            while (queue.length > 0) {
+                                const currentId = queue.shift()!;
+                                allCategories
+                                    .filter((c) => c.parentId === currentId)
+                                    .forEach((c) => {
+                                        if (!collectedIds.has(c.id)) {
+                                            collectedIds.add(c.id);
+                                            queue.push(c.id);
+                                        }
+                                    });
+                            }
+
+                            targetCategoryIds = Array.from(collectedIds);
+
+                            if (subcategorySlug) {
+                                subcategoryTarget = allCategories.find((c) => c.slug === subcategorySlug) || null;
+                            }
+
+                            currentCategoryMetadata = {
+                                id: target.id,
+                                name: target.name,
+                                slug: target.slug,
+                                parentId: parent?.id || null,
+                                parentName: parent?.name || null,
+                                parentSlug: parent?.slug || null,
+                                subcategories: directChildren.map((ch) => ({
+                                    id: ch.id,
+                                    name: ch.name,
+                                    slug: ch.slug,
+                                })),
+                            };
+                        }
                     }
 
-                    currentCategoryMetadata = {
-                        id: target.id,
-                        name: target.name,
-                        slug: target.slug,
-                        parentId: parent?.id || null,
-                        parentName: parent?.name || null,
-                        parentSlug: parent?.slug || null,
-                        subcategories: directChildren.map(ch => ({
-                            id: ch.id,
-                            name: ch.name,
-                            slug: ch.slug,
-                        })),
-                    };
-                }
-            } catch (err) {
-                console.error('Error resolving category hierarchy:', err);
-            }
-        }
+                    // 3c. Build Shared Base Filters (used by facets, price bounds, and product listing)
+                    const baseFacetFilters = [eq(products.isActive, true)];
 
-        // 4. Query Branching & Drizzle Logic
-        const filters = [eq(products.isActive, true)];
+                    if (subcategoryTarget) {
+                        baseFacetFilters.push(eq(products.categoryId, subcategoryTarget.id));
+                    } else if (targetCategoryIds.length === 1) {
+                        baseFacetFilters.push(eq(products.categoryId, targetCategoryIds[0]!));
+                    } else if (targetCategoryIds.length > 1) {
+                        baseFacetFilters.push(inArray(products.categoryId, targetCategoryIds));
+                    } else if (categoryId) {
+                        baseFacetFilters.push(eq(products.categoryId, categoryId));
+                    } else if (categorySlug) {
+                        baseFacetFilters.push(eq(categories.slug, categorySlug));
+                    }
 
-        if (subcategoryTarget) {
-            filters.push(eq(products.categoryId, subcategoryTarget.id));
-        } else if (targetCategoryIds.length === 1) {
-            filters.push(eq(products.categoryId, targetCategoryIds[0]));
-        } else if (targetCategoryIds.length > 1) {
-            filters.push(inArray(products.categoryId, targetCategoryIds));
-        } else if (categoryId) {
-            filters.push(eq(products.categoryId, categoryId));
-        } else if (categorySlug) {
-            filters.push(eq(categories.slug, categorySlug));
-        }
-        if (minPrice !== undefined && minPrice !== '') {
-            filters.push(sql`${products.price} >= ${Math.round(Number(minPrice) * 100)}`);
-        }
-        if (maxPrice !== undefined && maxPrice !== '') {
-            filters.push(sql`${products.price} <= ${Math.round(Number(maxPrice) * 100)}`);
-        }
-        if (normalizedAttributes) {
-            try {
-                const parsedAttr = JSON.parse(normalizedAttributes);
-                for (const [key, val] of Object.entries(parsedAttr)) {
-                    const valArray = Array.isArray(val) ? val : [val];
-                    if (valArray.length > 0) {
-                        const lowerKey = key.toLowerCase();
-                        const orConditions = valArray.map(v => {
-                            const lowerV = String(v).toLowerCase();
-                            return sql`(
-                                EXISTS (
-                                    SELECT 1 FROM jsonb_array_elements_text(
-                                        CASE 
-                                            WHEN jsonb_typeof(${products.attributes}->${key}) = 'array' 
-                                            THEN ${products.attributes}->${key} 
-                                            ELSE '[]'::jsonb 
+                    if (normalizedQ) {
+                        baseFacetFilters.push(buildKeywordSearchCondition(normalizedQ));
+                    }
+
+                    // 3d. Build Narrowing User Filters (price bounds + GIN-indexed `@>` attribute containment — H2)
+                    const extraUserFilters: any[] = [];
+                    if (minPrice !== undefined && minPrice !== '' && Number.isFinite(Number(minPrice))) {
+                        extraUserFilters.push(sql`${products.price} >= ${Math.round(Number(minPrice) * 100)}`);
+                    }
+                    if (maxPrice !== undefined && maxPrice !== '' && Number.isFinite(Number(maxPrice))) {
+                        extraUserFilters.push(sql`${products.price} <= ${Math.round(Number(maxPrice) * 100)}`);
+                    }
+                    if (parsedAttributesObj) {
+                        for (const [key, val] of Object.entries(parsedAttributesObj)) {
+                            const lowerKey = key.trim().toLowerCase();
+                            if (!lowerKey) continue;
+                            const valArray = Array.isArray(val) ? val : [val];
+                            const orConditions = valArray
+                                .map((v) => (v == null ? '' : String(v).trim().toLowerCase()))
+                                .filter(Boolean)
+                                .map((lowerV) => {
+                                    const containmentPayload = JSON.stringify({ [lowerKey]: [lowerV] });
+                                    return sql`${products.attributesNormalized} @> ${containmentPayload}::jsonb`;
+                                });
+
+                            if (orConditions.length > 0) {
+                                extraUserFilters.push(
+                                    orConditions.length === 1
+                                        ? orConditions[0]!
+                                        : sql`(${sql.join(orConditions, sql` OR `)})`
+                                );
+                            }
+                        }
+                    }
+
+                    const filters = [...baseFacetFilters, ...extraUserFilters];
+
+                    // Execute all DB reads sequentially on ONE checked-out pool connection
+                    // inside the search concurrency bulkhead (1 connection vs 5x fan-out).
+                    const dbPayload = await withSearchDbSlot(() =>
+                        withSingleConnection(async (connDb) => {
+                            // Query 1: Paginated product hits
+                            const orderByClauses =
+                                normalizedQ && !sort
+                                    ? [
+                                        desc(sql`ts_rank(${products.searchVector}, websearch_to_tsquery('english', ${normalizedQ}))`),
+                                        desc(products.id),
+                                    ]
+                                    : sort === 'price_asc'
+                                        ? [asc(products.price), asc(products.id)]
+                                        : sort === 'price_desc'
+                                            ? [desc(products.price), desc(products.id)]
+                                            : [desc(products.createdAt), desc(products.id)];
+
+                            const results = await connDb.select({
+                                id: products.id,
+                                name: products.name,
+                                slug: products.slug,
+                                description: products.description,
+                                price: products.price,
+                                stockQuantity: products.stockQuantity,
+                                attributes: products.attributes,
+                                images: products.images,
+                                categoryId: products.categoryId,
+                                categoryName: categories.name,
+                                categorySlug: categories.slug,
+                                createdAt: products.createdAt,
+                                tsRank: normalizedQ
+                                    ? sql`ts_rank(${products.searchVector}, websearch_to_tsquery('english', ${normalizedQ}))`.as('tsRank')
+                                    : sql`0`.as('tsRank')
+                            })
+                                .from(products)
+                                .leftJoin(categories, eq(products.categoryId, categories.id))
+                                .where(and(...filters))
+                                .orderBy(...orderByClauses)
+                                .limit(limitNum)
+                                .offset(offsetNum);
+
+                            // FAST PATH: Facets & priceRange already cached in Redis!
+                            // Pagination, sort changes, price slider drags, and attribute filter clicks
+                            // only run count + paginated hits (skipping facet & price-bounds scans completely).
+                            if (cachedFacetBundle) {
+                                const countRows = await connDb.select({
+                                    count: sql<number>`count(*)::int`,
+                                })
+                                    .from(products)
+                                    .leftJoin(categories, eq(products.categoryId, categories.id))
+                                    .where(and(...filters));
+
+                                return {
+                                    results,
+                                    totalHits: Number(countRows[0]?.count || 0),
+                                    computedFacetBundle: null as CachedFacetBundle | null,
+                                    rawAttrFacets: null as SqlAttributeFacetRow[] | null,
+                                    categoryFacetRows: null as Array<{
+                                        categoryId: string;
+                                        categoryName: string;
+                                        categorySlug: string;
+                                        count: number;
+                                    }> | null,
+                                    priceBounds: null as { minPrice: number | null; maxPrice: number | null } | null,
+                                };
+                            }
+
+                            // FACET MISS PATH: Compute stats + SQL-aggregated facets + SQL-aggregated category counts
+                            // Query 2: Consolidated totalHits + dynamic priceRange in a single table scan
+                            const statsResult = extraUserFilters.length === 0
+                                ? await connDb.select({
+                                    count: sql<number>`count(*)::int`,
+                                    minPrice: sql<number | null>`min(${products.price})`,
+                                    maxPrice: sql<number | null>`max(${products.price})`,
+                                })
+                                    .from(products)
+                                    .leftJoin(categories, eq(products.categoryId, categories.id))
+                                    .where(and(...baseFacetFilters))
+                                : await connDb.select({
+                                    count: sql<number>`count(*) FILTER (WHERE ${and(...extraUserFilters)})::int`,
+                                    minPrice: sql<number | null>`min(${products.price})`,
+                                    maxPrice: sql<number | null>`max(${products.price})`,
+                                })
+                                    .from(products)
+                                    .leftJoin(categories, eq(products.categoryId, categories.id))
+                                    .where(and(...baseFacetFilters));
+
+                            // Query 3 (H1): Aggregate attribute `(key, value, count)` tuples directly inside PostgreSQL
+                            // instead of transferring every product's JSONB attributes into Node.js RAM.
+                            const attrFacetExec = await connDb.execute(sql`
+                                SELECT
+                                    btrim(kv.key) AS attr_key,
+                                    btrim(v.txt) AS attr_val,
+                                    count(*)::int AS val_count
+                                FROM public.products
+                                LEFT JOIN public.categories ON products.category_id = categories.id
+                                CROSS JOIN LATERAL jsonb_each(
+                                    CASE
+                                        WHEN jsonb_typeof(products.attributes) = 'object' THEN products.attributes
+                                        ELSE '{}'::jsonb
+                                    END
+                                ) AS kv(key, val)
+                                CROSS JOIN LATERAL (
+                                    SELECT elem #>> '{}' AS txt
+                                    FROM jsonb_array_elements(
+                                        CASE
+                                            WHEN jsonb_typeof(kv.val) = 'array' THEN kv.val
+                                            WHEN jsonb_typeof(kv.val) = 'null' THEN '[]'::jsonb
+                                            ELSE jsonb_build_array(kv.val)
                                         END
-                                    ) AS elem WHERE lower(elem) = ${lowerV}
-                                ) 
-                                OR lower(${products.attributes}->>${key}) = ${lowerV}
-                                OR EXISTS (
-                                    SELECT 1 
-                                    FROM jsonb_each(${products.attributes}) AS kv(k, val)
-                                    WHERE lower(k) = ${lowerKey}
-                                      AND (
-                                          (jsonb_typeof(val) = 'array' AND EXISTS (
-                                              SELECT 1 FROM jsonb_array_elements_text(val) AS elem WHERE lower(elem) = ${lowerV}
-                                          ))
-                                          OR lower(val #>> '{}') = ${lowerV}
-                                      )
-                                )
-                            )`;
-                        });
-                        filters.push(sql`(${sql.join(orConditions, sql` OR `)})`);
-                    }
-                }
-            } catch (e) {}
-        }
+                                    ) AS elem
+                                    WHERE jsonb_typeof(elem) <> 'null'
+                                ) AS v
+                                WHERE ${and(...baseFacetFilters)}
+                                  AND btrim(kv.key) <> ''
+                                  AND v.txt IS NOT NULL
+                                  AND btrim(v.txt) <> ''
+                                GROUP BY btrim(kv.key), btrim(v.txt)
+                            `);
 
+                            const rawAttrFacets: SqlAttributeFacetRow[] = (
+                                attrFacetExec.rows as Array<{ attr_key: string; attr_val: string; val_count: number }>
+                            ).map((r) => ({
+                                attrKey: String(r.attr_key),
+                                attrVal: String(r.attr_val),
+                                count: Number(r.val_count) || 1,
+                            }));
 
+                            // Query 4 (H1): Aggregate category facets inside PostgreSQL via GROUP BY
+                            let catFacetWhere = baseFacetFilters;
+                            if (normalizedQ && (categoryId || categorySlug)) {
+                                catFacetWhere = [
+                                    eq(products.isActive, true),
+                                    buildKeywordSearchCondition(normalizedQ),
+                                ];
+                            } else if (subcategoryTarget && targetCategoryIds.length > 1) {
+                                catFacetWhere = [
+                                    eq(products.isActive, true),
+                                    inArray(products.categoryId, targetCategoryIds),
+                                ];
+                            }
 
-        let queryBase = db.select({
-            id: products.id,
-            name: products.name,
-            slug: products.slug,
-            description: products.description,
-            price: products.price,
-            stockQuantity: products.stockQuantity,
-            attributes: products.attributes,
-            images: products.images,
-            categoryId: products.categoryId,
-            categoryName: categories.name,
-            categorySlug: categories.slug,
-            createdAt: products.createdAt,
-            tsRank: normalizedQ ? sql`ts_rank(${products.searchVector}, websearch_to_tsquery('english', ${normalizedQ}))`.as('tsRank') : sql`0`.as('tsRank')
-        })
-        .from(products)
-        .leftJoin(categories, eq(products.categoryId, categories.id));
+                            const categoryFacetRows = await connDb.select({
+                                categoryId: categories.id,
+                                categoryName: categories.name,
+                                categorySlug: categories.slug,
+                                count: sql<number>`count(*)::int`,
+                            })
+                                .from(products)
+                                .innerJoin(categories, eq(products.categoryId, categories.id))
+                                .where(and(...catFacetWhere))
+                                .groupBy(categories.id, categories.name, categories.slug);
 
-        if (normalizedQ && !sort) {
-            // FTS and Trigram matching (Default sorting by relevance)
-            await db.execute(sql`SELECT set_config('pg_trgm.similarity_threshold', '0.25', true)`);
-            
-            filters.push(sql`(${products.searchVector} @@ websearch_to_tsquery('english', ${normalizedQ}) OR ${products.name} % ${normalizedQ} OR ${products.name} ILIKE ${'%' + normalizedQ + '%'})`);
-            
-            queryBase = queryBase.where(and(...filters))
-                                 .orderBy(desc(sql`ts_rank(${products.searchVector}, websearch_to_tsquery('english', ${normalizedQ}))`), desc(products.id));
-        } else {
-            if (normalizedQ) {
-                await db.execute(sql`SELECT set_config('pg_trgm.similarity_threshold', '0.25', true)`);
-                filters.push(sql`(${products.searchVector} @@ websearch_to_tsquery('english', ${normalizedQ}) OR ${products.name} % ${normalizedQ} OR ${products.name} ILIKE ${'%' + normalizedQ + '%'})`);
-            }
+                            return {
+                                results,
+                                totalHits: Number(statsResult[0]?.count || 0),
+                                computedFacetBundle: null as CachedFacetBundle | null,
+                                rawAttrFacets,
+                                categoryFacetRows,
+                                priceBounds: statsResult[0]
+                                    ? {
+                                        minPrice: statsResult[0].minPrice != null ? Number(statsResult[0].minPrice) : null,
+                                        maxPrice: statsResult[0].maxPrice != null ? Number(statsResult[0].maxPrice) : null,
+                                    }
+                                    : null,
+                            };
+                        })
+                    );
 
-            if (sort === 'price_asc') {
-                queryBase = queryBase.where(and(...filters)).orderBy(asc(products.price), asc(products.id));
-            } else if (sort === 'price_desc') {
-                queryBase = queryBase.where(and(...filters)).orderBy(desc(products.price), desc(products.id));
-            } else {
-                // Default sorting by newest
-                queryBase = queryBase.where(and(...filters)).orderBy(desc(products.createdAt), desc(products.id));
-            }
-        }
+                    // DB connection & search slot are already released before facet canonicalization & Redis writes
+                    const { results, totalHits, rawAttrFacets, categoryFacetRows, priceBounds } = dbPayload;
+                    const totalPages = Math.ceil(totalHits / limitNum);
 
-        // Count total hits query
-        const countQuery = db.select({ count: sql<number>`count(*)` })
-            .from(products)
-            .leftJoin(categories, eq(products.categoryId, categories.id))
-            .where(and(...filters));
+                    let resolvedFacetBundle: CachedFacetBundle;
+                    if (cachedFacetBundle) {
+                        resolvedFacetBundle = cachedFacetBundle;
+                    } else {
+                        // Compute Dynamic Price Range (converted from cents to whole dollars)
+                        let priceRange: { min: number; max: number } | undefined = undefined;
+                        if (priceBounds && priceBounds.minPrice != null && priceBounds.maxPrice != null) {
+                            priceRange = {
+                                min: Math.floor(priceBounds.minPrice / 100),
+                                max: Math.ceil(priceBounds.maxPrice / 100),
+                            };
+                        }
 
-        // Facets query (ignoring current attribute filters)
-        const facetFilters = [eq(products.isActive, true)];
-        if (subcategoryTarget) {
-            facetFilters.push(eq(products.categoryId, subcategoryTarget.id));
-        } else if (targetCategoryIds.length === 1) {
-            facetFilters.push(eq(products.categoryId, targetCategoryIds[0]));
-        } else if (targetCategoryIds.length > 1) {
-            facetFilters.push(inArray(products.categoryId, targetCategoryIds));
-        } else if (categoryId) {
-            facetFilters.push(eq(products.categoryId, categoryId));
-        } else if (categorySlug) {
-            facetFilters.push(eq(categories.slug, categorySlug));
-        }
-        if (normalizedQ) {
-            facetFilters.push(sql`(${products.searchVector} @@ websearch_to_tsquery('english', ${normalizedQ}) OR ${products.name} % ${normalizedQ} OR ${products.name} ILIKE ${'%' + normalizedQ + '%'})`);
-        }
+                        // Resolve attribute templates for matching categories directly from cached categories
+                        let templateCategoryIds: string[];
+                        if (subcategoryTarget) {
+                            templateCategoryIds = [subcategoryTarget.id];
+                        } else if (targetCategoryIds.length > 0) {
+                            templateCategoryIds = targetCategoryIds;
+                        } else {
+                            templateCategoryIds = (categoryFacetRows || []).map((r) => r.categoryId);
+                        }
 
-        const facetQuery = db.select({
-            attributes: products.attributes,
-            categoryId: categories.id,
-            categoryName: categories.name,
-            categorySlug: categories.slug,
-            attributeTemplate: categories.attributeTemplate
-        })
-        .from(products)
-        .leftJoin(categories, eq(products.categoryId, categories.id))
-        .where(and(...facetFilters));
+                        const categoryTemplates = templateCategoryIds
+                            .map((id) => categoryById.get(id)?.attributeTemplate)
+                            .filter((t): t is string[] => Array.isArray(t) && t.length > 0);
 
-        // When searching with keyword and a category is active, query all categories matching the search term
-        // Or when a subcategory is selected on a parent category page, query all sibling subcategories under the parent
-        let categoryFacetsQuery: any = null;
-        if (normalizedQ && (categoryId || categorySlug)) {
-            const catFilters = [eq(products.isActive, true)];
-            catFilters.push(sql`(${products.searchVector} @@ websearch_to_tsquery('english', ${normalizedQ}) OR ${products.name} % ${normalizedQ} OR ${products.name} ILIKE ${'%' + normalizedQ + '%'})`);
-            categoryFacetsQuery = db.select({
-                categoryId: categories.id,
-                categoryName: categories.name,
-                categorySlug: categories.slug,
-                count: sql<number>`count(*)`
-            })
-            .from(products)
-            .innerJoin(categories, eq(products.categoryId, categories.id))
-            .where(and(...catFilters))
-            .groupBy(categories.id, categories.name, categories.slug);
-        } else if (subcategoryTarget && targetCategoryIds.length > 1) {
-            const catFilters = [eq(products.isActive, true), inArray(products.categoryId, targetCategoryIds)];
-            categoryFacetsQuery = db.select({
-                categoryId: categories.id,
-                categoryName: categories.name,
-                categorySlug: categories.slug,
-                count: sql<number>`count(*)`
-            })
-            .from(products)
-            .innerJoin(categories, eq(products.categoryId, categories.id))
-            .where(and(...catFilters))
-            .groupBy(categories.id, categories.name, categories.slug);
-        }
+                        const facets = computeCanonicalFacetsFromAggregates(rawAttrFacets || [], categoryTemplates);
 
-        // Dynamic Price Bounds Query (ignoring user minPrice/maxPrice filters so the slider spans the full range)
-        const priceBoundsQuery = db.select({
-            minPrice: sql<number>`min(${products.price})`,
-            maxPrice: sql<number>`max(${products.price})`
-        })
-        .from(products)
-        .leftJoin(categories, eq(products.categoryId, categories.id))
-        .where(and(...facetFilters));
+                        const categoryFacets = (categoryFacetRows || [])
+                            .map((r) => ({
+                                id: r.categoryId,
+                                name: r.categoryName,
+                                slug: r.categorySlug,
+                                count: Number(r.count || 0),
+                            }))
+                            .sort((a, b) => b.count - a.count);
 
-        queryBase = queryBase.limit(limitNum).offset(offsetNum);
-
-        // Execute all database queries CONCURRENTLY via Promise.all
-        const [countResult, results, facetRows, categoryFacetRows, priceBoundsResult] = await Promise.all([
-            countQuery,
-            queryBase,
-            facetQuery,
-            categoryFacetsQuery || Promise.resolve(null),
-            priceBoundsQuery
-        ]);
-
-        const totalHits = Number(countResult[0]?.count || 0);
-        const totalPages = Math.ceil(totalHits / limitNum);
-
-        // Compute Dynamic Price Range (converted from cents to whole dollars)
-        let priceRange: { min: number; max: number } | undefined = undefined;
-        if (priceBoundsResult && priceBoundsResult[0] && priceBoundsResult[0].minPrice != null && priceBoundsResult[0].maxPrice != null) {
-            const rawMin = Number(priceBoundsResult[0].minPrice);
-            const rawMax = Number(priceBoundsResult[0].maxPrice);
-            priceRange = {
-                min: Math.floor(rawMin / 100),
-                max: Math.ceil(rawMax / 100)
-            };
-        }
-        
-        // Compute Facets with canonical casing and quality weighting
-        const categoryTemplates = facetRows.map((r: any) => r.attributeTemplate).filter(Boolean);
-        const facets = computeCanonicalFacets(facetRows, categoryTemplates);
-        let categoryFacets: any[] = [];
-
-            // Compute Category Facets
-            if (categoryFacetRows && Array.isArray(categoryFacetRows)) {
-                categoryFacets = categoryFacetRows.map((r: any) => ({
-                    id: r.categoryId,
-                    name: r.categoryName,
-                    slug: r.categorySlug,
-                    count: Number(r.count || 0)
-                })).sort((a: any, b: any) => b.count - a.count);
-            } else {
-                const categoryMap = new Map<string, { id: string, name: string, slug: string, count: number }>();
-                facetRows.forEach(row => {
-                    if (row.categoryId && row.categoryName && row.categorySlug) {
-                        const existing = categoryMap.get(row.categoryId) || { 
-                            id: row.categoryId, 
-                            name: row.categoryName, 
-                            slug: row.categorySlug, 
-                            count: 0 
+                        resolvedFacetBundle = {
+                            facets: Object.keys(facets).length > 0 ? facets : undefined,
+                            categoryFacets: categoryFacets.length > 0 ? categoryFacets : undefined,
+                            priceRange,
                         };
-                        existing.count += 1;
-                        categoryMap.set(row.categoryId, existing);
+
+                        try {
+                            await redisClient.set(
+                                facetCacheKey,
+                                JSON.stringify(resolvedFacetBundle),
+                                'EX',
+                                FACETS_CACHE_TTL_SECONDS
+                            );
+                        } catch (facetWriteErr) {
+                            console.error('Facet cache write failed (returning DB result):', facetWriteErr);
+                        }
                     }
-                });
-                categoryFacets = Array.from(categoryMap.values()).sort((a, b) => b.count - a.count);
-            }
 
-        const responseData = {
-            hits: results,
-            totalHits,
-            totalPages,
-            currentPage: pageNum,
-            facets: Object.keys(facets).length > 0 ? facets : undefined,
-            categoryFacets: categoryFacets.length > 0 ? categoryFacets : undefined,
-            priceRange,
-            currentCategory: currentCategoryMetadata || undefined
-        };
+                    const responseData = {
+                        hits: results,
+                        totalHits,
+                        totalPages,
+                        currentPage: pageNum,
+                        facets: resolvedFacetBundle.facets,
+                        categoryFacets: resolvedFacetBundle.categoryFacets,
+                        priceRange: resolvedFacetBundle.priceRange,
+                        currentCategory: currentCategoryMetadata || undefined,
+                    };
 
-        await redisClient.set(cacheKey, JSON.stringify(responseData), 'EX', 60);
+                    try {
+                        await redisClient.set(cacheKey, JSON.stringify(responseData), 'EX', 60);
+                    } catch (cacheWriteErr) {
+                        console.error('Search cache write failed (returning DB result):', cacheWriteErr);
+                    }
 
+                    return responseData;
+                } finally {
+                    inFlightSearches.delete(cacheKey);
+                }
+            })();
+
+            inFlightSearches.set(cacheKey, pendingSearch);
+        }
+
+        const responseData = await pendingSearch;
         return res.json(responseData);
     } catch (error: any) {
+        if (error instanceof SearchPoolBusyError) {
+            res.setHeader('Retry-After', '1');
+            return res.status(503).json({ error: 'Search service is temporarily busy. Please retry in a moment.' });
+        }
         console.error('Search API Error:', error);
         return res.status(500).json({ error: 'Failed to execute search query', details: error.message });
     }
