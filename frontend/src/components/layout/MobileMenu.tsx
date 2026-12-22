@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Menu, X, ShieldCheck, ChevronDown, ChevronRight, ArrowRight, Layers, Tag } from 'lucide-react';
@@ -9,10 +9,17 @@ import { Button } from '../ui/button';
 import { ImageWithFallback } from '../ui/image-with-fallback';
 import type { MegaMenuCategory } from './MegaMenu';
 
+function sortByOrderThenName(a: MegaMenuCategory, b: MegaMenuCategory): number {
+  const orderDiff = (a.displayOrder ?? 0) - (b.displayOrder ?? 0);
+  if (orderDiff !== 0) return orderDiff;
+  return a.name.localeCompare(b.name);
+}
+
+const emptySubscribe = () => () => {};
+
 export function MobileMenu({ 
   categories = [], 
   isAuthenticated, 
-  user, 
   handleLogout,
   isStaffAuthenticated,
   staff,
@@ -20,24 +27,20 @@ export function MobileMenu({
 }: {
   categories?: MegaMenuCategory[];
   isAuthenticated?: boolean;
-  user?: any;
+  user?: unknown;
   handleLogout?: () => void;
   isStaffAuthenticated?: boolean;
-  staff?: any;
+  staff?: { role?: string } | null;
   handleStaffLogout?: () => void;
 }) {
   const [isOpen, setIsOpen] = useState(false);
-  const [mounted, setMounted] = useState(false);
+  const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false);
   const [expandedParentIds, setExpandedParentIds] = useState<Record<string, boolean>>({});
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
 
   const { rootCategories, childrenMap } = useMemo(() => {
     const roots = categories
       .filter((c) => !c.parentId)
-      .sort((a, b) => a.name.localeCompare(b.name));
+      .sort(sortByOrderThenName);
 
     const map = new Map<string, MegaMenuCategory[]>();
     for (const cat of categories) {
@@ -48,10 +51,7 @@ export function MobileMenu({
       }
     }
     for (const [key, list] of map.entries()) {
-      map.set(
-        key,
-        list.sort((a, b) => a.name.localeCompare(b.name))
-      );
+      map.set(key, list.sort(sortByOrderThenName));
     }
 
     return { rootCategories: roots, childrenMap: map };
@@ -63,13 +63,8 @@ export function MobileMenu({
 
   const closeMenu = () => {
     setIsOpen(false);
+    setExpandedParentIds({});
   };
-
-  useEffect(() => {
-    if (!isOpen) {
-      setExpandedParentIds({});
-    }
-  }, [isOpen]);
 
   useEffect(() => {
     if (isOpen) {
@@ -87,13 +82,13 @@ export function MobileMenu({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setIsOpen(false);
+        closeMenu();
       }
     };
 
     const handleResize = () => {
       if (window.innerWidth >= 768) {
-        setIsOpen(false);
+        closeMenu();
       }
     };
 
@@ -244,7 +239,7 @@ export function MobileMenu({
                                           </span>
                                           <span className="text-xs text-muted-foreground block">
                                             {subcats.length} {subcats.length === 1 ? 'subcategory' : 'subcategories'}
-                                            {count > 0 ? ` · ${count} items` : ''}
+                                            {count > 0 ? ` · ${count} ${count === 1 ? 'item' : 'items'}` : ''}
                                           </span>
                                         </div>
                                       </div>
@@ -338,7 +333,7 @@ export function MobileMenu({
                                           {root.name}
                                         </span>
                                         <span className="text-xs text-muted-foreground block">
-                                          {count > 0 ? `${count} ${count === 1 ? 'item' : 'items'}` : 'Direct collection'}
+                                          {count} {count === 1 ? 'item' : 'items'}
                                         </span>
                                       </div>
                                     </div>

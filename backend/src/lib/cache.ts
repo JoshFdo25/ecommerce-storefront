@@ -12,11 +12,22 @@ export interface CachedCategory {
     parentId: string | null;
     imageUrl: string | null;
     attributeTemplate: string[] | null;
+    displayOrder: number;
+    isActive: boolean;
+    directProductCount: number;
     productCount: number;
+    subcategoryCount: number;
+}
+
+export interface CachedCategorySnapshot {
+    /** Effectively active categories (isActive=true and, if child, parent.isActive=true), ordered by (displayOrder ASC, name ASC). */
+    categories: CachedCategory[];
+    /** Category IDs hidden on the public storefront (isActive=false or parent.isActive=false). */
+    inactiveCategoryIds: string[];
 }
 
 const CATEGORIES_CACHE_TTL_SECONDS = 300; // 5 minutes (instantly invalidated by catalog_version bump)
-const inFlightCategories = new Map<string, Promise<CachedCategory[]>>();
+const inFlightCategorySnapshots = new Map<string, Promise<CachedCategorySnapshot>>();
 
 /**
  * Gets the current global catalog version from Redis.
@@ -40,29 +51,32 @@ export const bumpCatalogVersion = async (): Promise<void> => {
 };
 
 /**
- * Loads all categories with rolled-up active product counts, cached in Redis under
- * `categories:v${catalogVersion}` (TTL 5 min) with single-flight stampede protection (H1).
- * Shared by both `catalogController.getCategories` and `searchController.searchProducts`.
+ * Loads the public category snapshot (effectively-active categories with rolled-up active
+ * product counts + inactive category IDs for zero-join search filtering), cached in Redis
+ * under `categories_snapshot:v${catalogVersion}` (TTL 5 min) with single-flight protection.
  */
-export const getCachedCategories = async (
+export const getCachedCategorySnapshot = async (
     providedCatalogVersion?: string,
     connDb?: NodePgDatabase<typeof schema>
-): Promise<CachedCategory[]> => {
+): Promise<CachedCategorySnapshot> => {
     const version = providedCatalogVersion || (await getCatalogVersion());
-    const cacheKey = `categories:v${version}`;
+    const cacheKey = `categories_snapshot:v${version}`;
 
     // 1. Check Redis cache (fail open if Redis is momentarily unreachable)
     try {
         const cached = await redisClient.get(cacheKey);
         if (cached) {
-            return JSON.parse(cached) as CachedCategory[];
+            const parsed = JSON.parse(cached) as CachedCategorySnapshot;
+            if (Array.isArray(parsed?.categories) && Array.isArray(parsed?.inactiveCategoryIds)) {
+                return parsed;
+            }
         }
     } catch (err) {
-        console.error('Categories cache read failed (falling back to DB):', err);
+        console.error('Categories snapshot cache read failed (falling back to DB):', err);
     }
 
     // 2. Single-flight deduplication across concurrent misses
-    let pending = inFlightCategories.get(cacheKey);
+    let pending = inFlightCategorySnapshots.get(cacheKey);
     if (!pending) {
         pending = (async () => {
             try {
@@ -75,6 +89,8 @@ export const getCachedCategories = async (
                         parentId: categories.parentId,
                         imageUrl: categories.imageUrl,
                         attributeTemplate: categories.attributeTemplate,
+                        displayOrder: categories.displayOrder,
+                        isActive: categories.isActive,
                         directProductCount: sql<number>`cast(count(${products.id}) as integer)`,
                     })
                     .from(categories)
@@ -83,18 +99,37 @@ export const getCachedCategories = async (
                         and(eq(products.categoryId, categories.id), eq(products.isActive, true))
                     )
                     .groupBy(categories.id)
-                    .orderBy(asc(categories.name));
+                    .orderBy(asc(categories.displayOrder), asc(categories.name));
 
-                // Build rolled-up product counts (direct products + all descendant subcategories)
-                const childrenMap = new Map<string, string[]>();
+                const rowById = new Map(rows.map((r) => [r.id, r]));
+                const effectiveActiveIds = new Set<string>();
+                const inactiveCategoryIds: string[] = [];
+
+                // Effective visibility: active AND (if child, parent is also active)
+                for (const row of rows) {
+                    const parentRow = row.parentId ? rowById.get(row.parentId) : undefined;
+                    const isEffectivelyActive =
+                        Boolean(row.isActive) && (!row.parentId || Boolean(parentRow?.isActive));
+
+                    if (isEffectivelyActive) {
+                        effectiveActiveIds.add(row.id);
+                    } else {
+                        inactiveCategoryIds.push(row.id);
+                    }
+                }
+
+                // Roll up active product counts strictly across effectively-active children
+                // so public department totals always match visible storefront products.
+                const activeChildrenMap = new Map<string, string[]>();
                 const directCountMap = new Map<string, number>();
 
                 for (const row of rows) {
+                    if (!effectiveActiveIds.has(row.id)) continue;
                     directCountMap.set(row.id, Number(row.directProductCount) || 0);
-                    if (row.parentId) {
-                        const list = childrenMap.get(row.parentId) || [];
+                    if (row.parentId && effectiveActiveIds.has(row.parentId)) {
+                        const list = activeChildrenMap.get(row.parentId) || [];
                         list.push(row.id);
-                        childrenMap.set(row.parentId, list);
+                        activeChildrenMap.set(row.parentId, list);
                     }
                 }
 
@@ -102,35 +137,58 @@ export const getCachedCategories = async (
                     if (visited.has(catId)) return 0;
                     visited.add(catId);
                     let total = directCountMap.get(catId) || 0;
-                    const childIds = childrenMap.get(catId) || [];
+                    const childIds = activeChildrenMap.get(catId) || [];
                     for (const childId of childIds) {
                         total += getRolledUpCount(childId, visited);
                     }
                     return total;
                 };
 
-                const result: CachedCategory[] = rows.map(({ directProductCount, attributeTemplate, ...cat }) => ({
-                    ...cat,
-                    attributeTemplate: Array.isArray(attributeTemplate) ? (attributeTemplate as string[]) : null,
-                    productCount: getRolledUpCount(cat.id),
-                }));
+                const activeCategories: CachedCategory[] = rows
+                    .filter((row) => effectiveActiveIds.has(row.id))
+                    .map(({ directProductCount, attributeTemplate, ...cat }) => ({
+                        ...cat,
+                        displayOrder: Number(cat.displayOrder) || 0,
+                        isActive: true,
+                        attributeTemplate: Array.isArray(attributeTemplate) ? (attributeTemplate as string[]) : null,
+                        directProductCount: Number(directProductCount) || 0,
+                        productCount: getRolledUpCount(cat.id),
+                        subcategoryCount: (activeChildrenMap.get(cat.id) || []).length,
+                    }));
+
+                const snapshot: CachedCategorySnapshot = {
+                    categories: activeCategories,
+                    inactiveCategoryIds,
+                };
 
                 try {
-                    await redisClient.set(cacheKey, JSON.stringify(result), 'EX', CATEGORIES_CACHE_TTL_SECONDS);
+                    await redisClient.set(cacheKey, JSON.stringify(snapshot), 'EX', CATEGORIES_CACHE_TTL_SECONDS);
                 } catch (err) {
-                    console.error('Categories cache write failed (returning DB result):', err);
+                    console.error('Categories snapshot cache write failed (returning DB result):', err);
                 }
 
-                return result;
+                return snapshot;
             } finally {
-                inFlightCategories.delete(cacheKey);
+                inFlightCategorySnapshots.delete(cacheKey);
             }
         })();
 
-        inFlightCategories.set(cacheKey, pending);
+        inFlightCategorySnapshots.set(cacheKey, pending);
     }
 
     return await pending;
+};
+
+/**
+ * Loads all effectively-active categories with rolled-up active product counts,
+ * backed by `getCachedCategorySnapshot`.
+ */
+export const getCachedCategories = async (
+    providedCatalogVersion?: string,
+    connDb?: NodePgDatabase<typeof schema>
+): Promise<CachedCategory[]> => {
+    const snapshot = await getCachedCategorySnapshot(providedCatalogVersion, connDb);
+    return snapshot.categories;
 };
 
 /**

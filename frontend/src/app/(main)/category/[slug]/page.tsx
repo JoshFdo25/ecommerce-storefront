@@ -1,13 +1,23 @@
 import { formatCurrency } from '@/lib/utils';
 import { ChevronRight, Search } from 'lucide-react';
 import Link from 'next/link';
+import { notFound } from 'next/navigation';
 import { ImageWithFallback } from '@/components/ui/image-with-fallback';
 import { SortDropdown } from '@/components/catalog/SortDropdown';
 import { FilterSidebar } from '@/components/catalog/FilterSidebar';
 import { PaginationControls } from '@/components/catalog/PaginationControls';
 import { CategoryFilterPills } from '@/components/catalog/CategoryFilterPills';
 
-function Hit({ hit }: { hit: any }) {
+interface CatalogHit {
+  id: string;
+  name: string;
+  slug: string;
+  price: number;
+  stockQuantity: number;
+  images?: string[] | null;
+}
+
+function Hit({ hit }: { hit: CatalogHit }) {
   const imageUrl = Array.isArray(hit.images) && hit.images.length > 0
     ? hit.images[0]
     : '';
@@ -48,7 +58,13 @@ function Hit({ hit }: { hit: any }) {
   );
 }
 
-export default async function CategoryPage({ params, searchParams }: { params: Promise<{ slug: string }>, searchParams: Promise<any> }) {
+export default async function CategoryPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ slug: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
   const { slug } = await params;
   const resolvedParams = await searchParams;
 
@@ -69,6 +85,11 @@ export default async function CategoryPage({ params, searchParams }: { params: P
   });
 
   const data = res.ok ? await res.json() : { hits: [], facets: {}, totalPages: 0 };
+
+  if (data?.categoryNotFound) {
+    notFound();
+  }
+
   const hasNoResults = !data?.hits || data.hits.length === 0;
 
   const categoryName = data.currentCategory?.name || slug
@@ -102,15 +123,11 @@ export default async function CategoryPage({ params, searchParams }: { params: P
           <h1 className="text-3xl lg:text-4xl font-extrabold tracking-tight text-foreground">
             {categoryName}
           </h1>
-          <p className="text-muted-foreground mt-2 max-w-2xl">
-            Explore our curated selection of {categoryName.toLowerCase()} products.
-          </p>
 
           {/* Subcategory Filter Pills */}
           {data.currentCategory?.subcategories && data.currentCategory.subcategories.length > 0 && (
             <CategoryFilterPills
               categoryName={categoryName}
-              categorySlug={slug}
               totalHits={data.totalHits ?? data.hits.length}
               subcategories={data.currentCategory.subcategories}
               categoryFacets={data.categoryFacets || []}
@@ -151,7 +168,7 @@ export default async function CategoryPage({ params, searchParams }: { params: P
 
               {!hasNoResults && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-                  {data.hits.map((hit: any) => (
+                  {data.hits.map((hit: CatalogHit) => (
                     <div key={hit.id} className="h-full">
                       <Hit hit={hit} />
                     </div>

@@ -17,13 +17,136 @@ import { canonicalizeProductAttributes, toSmartTitleCase } from '../utils/attrib
 // --- Category CRUD ---
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SLUG_REGEX = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+function getPgErrorCode(error: any): string | undefined {
+    return error?.code || error?.cause?.code;
+}
+
+function getPgErrorMessage(error: any): string {
+    return String(error?.cause?.message || error?.message || '');
+}
+
+function mapCategoryConstraintError(pgCode: string | undefined, pgMsg: string): { status: number; error: string } | null {
+    if (pgCode === '23505') {
+        return { status: 409, error: 'Slug must be unique' };
+    }
+    if (pgCode === '23503') {
+        return { status: 400, error: 'Parent category not found' };
+    }
+    if (pgCode === '23514') {
+        if (/deeper than 2 levels/i.test(pgMsg)) {
+            return { status: 400, error: 'Subcategories cannot be nested deeper than 2 levels' };
+        }
+        if (/with subcategories cannot become a subcategory/i.test(pgMsg)) {
+            return { status: 400, error: 'A parent category with subcategories cannot become a subcategory' };
+        }
+        if (/own parent|parent_not_self/i.test(pgMsg)) {
+            return { status: 400, error: 'A category cannot be its own parent' };
+        }
+        if (/display_order/i.test(pgMsg)) {
+            return { status: 400, error: 'Display order must be 0 or greater' };
+        }
+        return { status: 400, error: 'Invalid category hierarchy or configuration' };
+    }
+    return null;
+}
 
 const CategorySchema = z.object({
-    name: z.string().min(1),
-    slug: z.string().min(1),
+    name: z.string().trim().min(1, 'Category name is required').max(100),
+    slug: z
+        .string()
+        .trim()
+        .toLowerCase()
+        .min(1, 'Category slug is required')
+        .max(100)
+        .regex(SLUG_REGEX, 'Slug may only contain lowercase letters, numbers, and hyphens'),
     parentId: z.string().uuid().optional().nullable(),
     attributeTemplate: z.array(z.string()).optional(),
+    displayOrder: z.coerce.number().int().min(0).max(9999).optional(),
+    isActive: z.boolean().optional(),
 });
+
+const UpdateCategorySchema = CategorySchema.partial().extend({
+    removeImage: z.boolean().optional(),
+});
+
+export const getAdminCategories = async (req: Request, res: Response) => {
+    try {
+        const staffId = req.staff?.id;
+        if (!staffId) {
+            return res.status(401).json({ error: 'Staff authentication required' });
+        }
+
+        const result = await withStaffTransaction(staffId, async (tx) => {
+            const rows = await tx
+                .select({
+                    id: categories.id,
+                    name: categories.name,
+                    slug: categories.slug,
+                    parentId: categories.parentId,
+                    imageUrl: categories.imageUrl,
+                    attributeTemplate: categories.attributeTemplate,
+                    displayOrder: categories.displayOrder,
+                    isActive: categories.isActive,
+                    directProductCount: sql<number>`cast(count(${products.id}) as integer)`,
+                })
+                .from(categories)
+                .leftJoin(
+                    products,
+                    and(eq(products.categoryId, categories.id), eq(products.isActive, true))
+                )
+                .groupBy(categories.id)
+                .orderBy(asc(categories.displayOrder), asc(categories.name));
+
+            const rowById = new Map<string, (typeof rows)[number]>();
+            const childrenMap = new Map<string, string[]>();
+            const directCountMap = new Map<string, number>();
+
+            for (const row of rows) {
+                rowById.set(row.id, row);
+                directCountMap.set(row.id, Number(row.directProductCount) || 0);
+                if (row.parentId) {
+                    const list = childrenMap.get(row.parentId) || [];
+                    list.push(row.id);
+                    childrenMap.set(row.parentId, list);
+                }
+            }
+
+            const getRolledUpCount = (catId: string, visited = new Set<string>()): number => {
+                if (visited.has(catId)) return 0;
+                visited.add(catId);
+                let total = directCountMap.get(catId) || 0;
+                const childIds = childrenMap.get(catId) || [];
+                for (const childId of childIds) {
+                    total += getRolledUpCount(childId, visited);
+                }
+                return total;
+            };
+
+            return rows.map((row: (typeof rows)[number]) => {
+                const { directProductCount, attributeTemplate, ...cat } = row;
+                const parentRow = cat.parentId ? rowById.get(cat.parentId) : undefined;
+                const effectivelyActive = Boolean(cat.isActive) && (!cat.parentId || Boolean(parentRow?.isActive));
+                return {
+                    ...cat,
+                    displayOrder: Number(cat.displayOrder) || 0,
+                    isActive: Boolean(cat.isActive),
+                    effectivelyActive,
+                    attributeTemplate: Array.isArray(attributeTemplate) ? (attributeTemplate as string[]) : [],
+                    directProductCount: Number(directProductCount) || 0,
+                    productCount: getRolledUpCount(cat.id),
+                    subcategoryCount: (childrenMap.get(cat.id) || []).length,
+                };
+            });
+        });
+
+        return res.json(result);
+    } catch (error) {
+        console.error('Get admin categories error:', error);
+        return res.status(500).json({ error: 'Internal Server Error' });
+    }
+};
 
 export const createCategory = async (req: Request, res: Response) => {
     try {
@@ -34,22 +157,47 @@ export const createCategory = async (req: Request, res: Response) => {
 
         const validatedData = CategorySchema.parse(req.body);
         if (validatedData.attributeTemplate) {
-            validatedData.attributeTemplate = validatedData.attributeTemplate
-                .map(k => toSmartTitleCase(k.trim()))
-                .filter(Boolean);
+            validatedData.attributeTemplate = Array.from(
+                new Set(
+                    validatedData.attributeTemplate
+                        .map(k => toSmartTitleCase(k.trim()))
+                        .filter(Boolean)
+                )
+            );
         }
-        const [category] = await withStaffTransaction(staffId, async (tx) => {
-            return await tx.insert(categories).values(validatedData).returning();
+
+        const txResult = await withStaffTransaction(staffId, async (tx) => {
+            if (validatedData.parentId) {
+                const [parent] = await tx
+                    .select({ id: categories.id, parentId: categories.parentId })
+                    .from(categories)
+                    .where(eq(categories.id, validatedData.parentId))
+                    .limit(1);
+
+                if (!parent) {
+                    return { status: 400 as const, error: 'Parent category not found' };
+                }
+                if (parent.parentId !== null) {
+                    return { status: 400 as const, error: 'Subcategories cannot be nested deeper than 2 levels' };
+                }
+            }
+
+            const [category] = await tx.insert(categories).values(validatedData).returning();
+            return { status: 201 as const, category };
         });
-        
+
+        if (txResult.status !== 201) {
+            return res.status(txResult.status).json({ error: txResult.error });
+        }
+
         await bumpCatalogVersion();
         triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
-        
-        return res.status(201).json(category);
+
+        return res.status(201).json(txResult.category);
     } catch (error: any) {
         if (error instanceof z.ZodError) return res.status(400).json({ error: error.issues });
-        if (error.code === '23505') return res.status(409).json({ error: 'Slug must be unique' });
-        if (error.code === '23503') return res.status(400).json({ error: 'Parent category not found' });
+        const mapped = mapCategoryConstraintError(getPgErrorCode(error), getPgErrorMessage(error));
+        if (mapped) return res.status(mapped.status).json({ error: mapped.error });
         console.error('Create category error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
@@ -66,33 +214,114 @@ export const updateCategory = async (req: Request, res: Response) => {
         if (!UUID_REGEX.test(id)) {
             return res.status(400).json({ error: 'Invalid category ID format' });
         }
-        const validatedData = CategorySchema.partial().parse(req.body);
+
+        const { removeImage, ...validatedData } = UpdateCategorySchema.parse(req.body);
         if (validatedData.parentId && validatedData.parentId === id) {
             return res.status(400).json({ error: 'A category cannot be its own parent' });
         }
         if (validatedData.attributeTemplate) {
-            validatedData.attributeTemplate = validatedData.attributeTemplate
-                .map(k => toSmartTitleCase(k.trim()))
-                .filter(Boolean);
+            validatedData.attributeTemplate = Array.from(
+                new Set(
+                    validatedData.attributeTemplate
+                        .map(k => toSmartTitleCase(k.trim()))
+                        .filter(Boolean)
+                )
+            );
         }
-        
-        const [category] = await withStaffTransaction(staffId, async (tx) => {
-            return await tx.update(categories)
-                .set(validatedData)
+
+        const txResult = await withStaffTransaction(staffId, async (tx) => {
+            const [existing] = await tx
+                .select({
+                    id: categories.id,
+                    parentId: categories.parentId,
+                    imageUrl: categories.imageUrl,
+                })
+                .from(categories)
+                .where(eq(categories.id, id))
+                .limit(1);
+
+            if (!existing) {
+                return { status: 404 as const, error: 'Category not found' };
+            }
+
+            if (validatedData.parentId) {
+                const [parent] = await tx
+                    .select({ id: categories.id, parentId: categories.parentId })
+                    .from(categories)
+                    .where(eq(categories.id, validatedData.parentId))
+                    .limit(1);
+
+                if (!parent) {
+                    return { status: 400 as const, error: 'Parent category not found' };
+                }
+                if (parent.parentId !== null) {
+                    return { status: 400 as const, error: 'Subcategories cannot be nested deeper than 2 levels' };
+                }
+
+                const existingChildren = await tx
+                    .select({ id: categories.id })
+                    .from(categories)
+                    .where(eq(categories.parentId, id))
+                    .limit(1);
+                if (existingChildren.length > 0) {
+                    return {
+                        status: 400 as const,
+                        error: 'A parent category with subcategories cannot become a subcategory',
+                    };
+                }
+            }
+
+            const setPayload: Record<string, unknown> = { ...validatedData };
+            if (removeImage) {
+                setPayload.imageUrl = null;
+            }
+
+            if (Object.keys(setPayload).length === 0) {
+                const [unchanged] = await tx
+                    .select()
+                    .from(categories)
+                    .where(eq(categories.id, id))
+                    .limit(1);
+                return { status: 200 as const, category: unchanged, removedImageUrl: null as string | null };
+            }
+
+            const [category] = await tx
+                .update(categories)
+                .set(setPayload)
                 .where(eq(categories.id, id))
                 .returning();
+
+            if (!category) {
+                return { status: 404 as const, error: 'Category not found' };
+            }
+
+            return {
+                status: 200 as const,
+                category,
+                removedImageUrl: removeImage ? existing.imageUrl : null,
+            };
         });
-            
-        if (!category) return res.status(404).json({ error: 'Category not found' });
-        
+
+        if (txResult.status !== 200) {
+            return res.status(txResult.status).json({ error: txResult.error });
+        }
+
+        // Strictly post-commit Storage cleanup when removing an existing category image
+        if (txResult.removedImageUrl) {
+            const oldPath = extractStorageObjectPath(txResult.removedImageUrl, 'categories');
+            if (oldPath) {
+                await removeStorageObjectsSafely('categories', [oldPath]);
+            }
+        }
+
         await bumpCatalogVersion();
         triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
 
-        return res.json(category);
+        return res.json(txResult.category);
     } catch (error: any) {
         if (error instanceof z.ZodError) return res.status(400).json({ error: error.issues });
-        if (error.code === '23503') return res.status(400).json({ error: 'Parent category not found' });
-        if (error.code === '23514') return res.status(400).json({ error: 'A category cannot be its own parent' });
+        const mapped = mapCategoryConstraintError(getPgErrorCode(error), getPgErrorMessage(error));
+        if (mapped) return res.status(mapped.status).json({ error: mapped.error });
         console.error('Update category error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }
@@ -111,13 +340,33 @@ export const deleteCategory = async (req: Request, res: Response) => {
         }
 
         const txResult = await withStaffTransaction(staffId, async (tx) => {
-            // 1. FK Safety Check
-            const linkedProducts = await tx.select({ id: products.id }).from(products).where(eq(products.categoryId, id)).limit(1);
-            if (linkedProducts.length > 0) {
-                return { status: 400 as const, error: "Cannot delete category: Please reassign or delete the products linked to this category first." };
+            // 1. Subcategory FK Safety Check (prevents orphaning child categories)
+            const childCategories = await tx
+                .select({ id: categories.id })
+                .from(categories)
+                .where(eq(categories.parentId, id))
+                .limit(1);
+            if (childCategories.length > 0) {
+                return {
+                    status: 400 as const,
+                    error: 'Cannot delete category: Please delete or reassign its subcategories first.',
+                };
             }
 
-            // 2. Fetch and delete category atomically under staff RLS
+            // 2. Linked Products FK Safety Check
+            const linkedProducts = await tx
+                .select({ id: products.id })
+                .from(products)
+                .where(eq(products.categoryId, id))
+                .limit(1);
+            if (linkedProducts.length > 0) {
+                return {
+                    status: 400 as const,
+                    error: 'Cannot delete category: Please reassign or delete the products linked to this category first.',
+                };
+            }
+
+            // 3. Fetch and delete category atomically under staff RLS
             const [category] = await tx.delete(categories).where(eq(categories.id, id)).returning();
             if (!category) {
                 return { status: 404 as const, error: 'Category not found' };
@@ -135,12 +384,17 @@ export const deleteCategory = async (req: Request, res: Response) => {
                 await removeStorageObjectsSafely('categories', [oldPath]);
             }
         }
-        
+
         await bumpCatalogVersion();
         triggerFrontendRevalidation(['categories', 'products', 'catalog']).catch(console.error);
 
         return res.json({ message: 'Category deleted successfully' });
-    } catch (error) {
+    } catch (error: any) {
+        if (getPgErrorCode(error) === '23503') {
+            return res.status(400).json({
+                error: 'Cannot delete category while linked products or subcategories exist.',
+            });
+        }
         console.error('Delete category error:', error);
         return res.status(500).json({ error: 'Internal Server Error' });
     }

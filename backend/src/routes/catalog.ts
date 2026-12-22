@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { searchProducts, searchRateLimiter } from '../controllers/searchController';
 import { getProductBySlug, getCategories, uploadCategoryImage, getPopularProductSlugs } from '../controllers/catalogController';
 import { 
+  getAdminCategories,
   createCategory, 
   updateCategory, 
   deleteCategory, 
@@ -37,6 +38,7 @@ router.post(
   uploadCategoryImage
 );
 
+router.get('/admin/categories', requireStaffPermission('catalog:read'), getAdminCategories);
 router.post('/categories', requireStaffPermission('catalog:write'), createCategory);
 router.put('/categories/:id', requireStaffPermission('catalog:write'), updateCategory);
 router.delete('/categories/:id', requireStaffPermission('catalog:delete'), deleteCategory);

@@ -1,12 +1,13 @@
 'use client';
 
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useTransition } from 'react';
+import { useMemo, useTransition } from 'react';
 
 export interface SubcategoryItem {
   id: string;
   name: string;
   slug: string;
+  displayOrder?: number;
 }
 
 export interface CategoryFacetItem {
@@ -18,7 +19,6 @@ export interface CategoryFacetItem {
 
 interface CategoryFilterPillsProps {
   categoryName: string;
-  categorySlug: string;
   totalHits: number;
   subcategories: SubcategoryItem[];
   categoryFacets?: CategoryFacetItem[];
@@ -26,7 +26,6 @@ interface CategoryFilterPillsProps {
 
 export function CategoryFilterPills({
   categoryName,
-  categorySlug,
   totalHits,
   subcategories,
   categoryFacets = [],
@@ -36,6 +35,16 @@ export function CategoryFilterPills({
   const [isPending, startTransition] = useTransition();
 
   const selectedCategorySlug = searchParams.get('categorySlug') || '';
+
+  const sortedSubcategories = useMemo(
+    () =>
+      [...subcategories].sort((a, b) => {
+        const orderDiff = (a.displayOrder ?? 0) - (b.displayOrder ?? 0);
+        if (orderDiff !== 0) return orderDiff;
+        return a.name.localeCompare(b.name);
+      }),
+    [subcategories]
+  );
 
   // Calculate the total product count for the parent category
   const parentTotalCount = categoryFacets.length > 0
@@ -85,8 +94,8 @@ export function CategoryFilterPills({
       </button>
 
       {/* Subcategory Pills */}
-      {subcategories.map((sub) => {
-        const count = categoryFacets.find((cf) => cf.id === sub.id || cf.slug === sub.slug)?.count;
+      {sortedSubcategories.map((sub) => {
+        const count = categoryFacets.find((cf) => cf.id === sub.id || cf.slug === sub.slug)?.count ?? 0;
         const isSelected = selectedCategorySlug === sub.slug;
 
         return (
@@ -102,11 +111,9 @@ export function CategoryFilterPills({
             }`}
           >
             <span>{sub.name}</span>
-            {count !== undefined && (
-              <span className={`text-[10px] ${isSelected ? 'opacity-80' : 'text-muted-foreground'}`}>
-                ({count})
-              </span>
-            )}
+            <span className={`text-[10px] ${isSelected ? 'opacity-80' : 'text-muted-foreground'}`}>
+              ({count})
+            </span>
           </button>
         );
       })}

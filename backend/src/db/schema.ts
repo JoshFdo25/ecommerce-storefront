@@ -56,9 +56,11 @@ export const categories = pgTable('categories', {
     id: uuid('id').primaryKey().defaultRandom(),
     name: varchar('name', { length: 100 }).notNull(),
     slug: varchar('slug', { length: 100 }).unique().notNull(),
-    parentId: uuid('parent_id').references((): AnyPgColumn => categories.id, { onDelete: 'set null' }),
+    parentId: uuid('parent_id').references((): AnyPgColumn => categories.id, { onDelete: 'restrict' }),
     imageUrl: varchar('image_url', { length: 255 }),
-    attributeTemplate: jsonb('attribute_template').default([])
+    attributeTemplate: jsonb('attribute_template').default([]),
+    displayOrder: integer('display_order').default(0).notNull(),
+    isActive: boolean('is_active').default(true).notNull(),
 }, (t) => ({
     parentIdIdx: index('idx_categories_parent_id').on(t.parentId),
 }));

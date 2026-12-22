@@ -2,9 +2,9 @@ import { Request, Response } from 'express';
 import crypto from 'crypto';
 import { db } from '../db';
 import { products, categories } from '../db/schema';
-import { eq, and, desc, aliasedTable } from 'drizzle-orm';
+import { eq, and, or, desc, isNull, notInArray, aliasedTable } from 'drizzle-orm';
 import { withStaffTransaction } from '../db/utils';
-import { bumpCatalogVersion, getCachedCategories, triggerFrontendRevalidation } from '../lib/cache';
+import { bumpCatalogVersion, getCachedCategories, getCachedCategorySnapshot, triggerFrontendRevalidation } from '../lib/cache';
 import {
     supabaseAdmin as supabase,
     extractStorageObjectPath,
@@ -38,7 +38,20 @@ export const getProductBySlug = async (req: Request, res: Response) => {
             .from(products)
             .leftJoin(categories, eq(products.categoryId, categories.id))
             .leftJoin(parentCategories, eq(categories.parentId, parentCategories.id))
-            .where(and(eq(products.slug, slug), eq(products.isActive, true)))
+            .where(
+                and(
+                    eq(products.slug, slug),
+                    eq(products.isActive, true),
+                    // Hide products belonging to Draft categories (or subcategories under a Draft parent)
+                    or(
+                        isNull(products.categoryId),
+                        and(
+                            eq(categories.isActive, true),
+                            or(isNull(categories.parentId), eq(parentCategories.isActive, true))
+                        )
+                    )
+                )
+            )
             .limit(1);
 
         if (result.length === 0) {
@@ -54,11 +67,25 @@ export const getProductBySlug = async (req: Request, res: Response) => {
 
 export const getPopularProductSlugs = async (req: Request, res: Response) => {
     try {
-        // Deterministic ordering aligned with idx_products_active_newest (R3 L4)
+        // Deterministic ordering aligned with idx_products_active_newest (R3 L4),
+        // skipping Draft categories using the Redis-cached snapshot (zero extra joins).
+        const { inactiveCategoryIds } = await getCachedCategorySnapshot().catch(() => ({
+            categories: [],
+            inactiveCategoryIds: [] as string[],
+        }));
+
+        const whereClause =
+            inactiveCategoryIds.length > 0
+                ? and(
+                    eq(products.isActive, true),
+                    or(isNull(products.categoryId), notInArray(products.categoryId, inactiveCategoryIds))
+                )
+                : eq(products.isActive, true);
+
         const result = await db
             .select({ slug: products.slug })
             .from(products)
-            .where(eq(products.isActive, true))
+            .where(whereClause)
             .orderBy(desc(products.createdAt), desc(products.id))
             .limit(100);
 

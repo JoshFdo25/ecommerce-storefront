@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { ChevronRight, ArrowRight, Layers, Tag } from 'lucide-react';
+import { ChevronRight, ArrowRight, Layers } from 'lucide-react';
 import { ImageWithFallback } from '@/components/ui/image-with-fallback';
 
 interface Category {
@@ -8,12 +8,18 @@ interface Category {
   slug: string;
   parentId: string | null;
   imageUrl?: string | null;
+  displayOrder?: number;
   productCount?: number;
+}
+
+function sortByOrderThenName(a: Category, b: Category): number {
+  const orderDiff = (a.displayOrder ?? 0) - (b.displayOrder ?? 0);
+  if (orderDiff !== 0) return orderDiff;
+  return a.name.localeCompare(b.name);
 }
 
 export const metadata = {
   title: 'All Categories | Acme Store',
-  description: 'Explore our complete catalog by department, hardware, and specialty categories.',
 };
 
 export default async function CategoriesPage() {
@@ -23,12 +29,16 @@ export default async function CategoriesPage() {
 
   const categories: Category[] = res.ok ? await res.json() : [];
 
-  // Group into parent categories and children
-  const parentCategories = categories.filter((c) => !c.parentId);
+  // Group into parent departments and subcategories ordered by (displayOrder ASC, name ASC)
+  const parentCategories = categories
+    .filter((c) => !c.parentId)
+    .sort(sortByOrderThenName);
   const childCategories = categories.filter((c) => c.parentId);
 
   const getSubcategories = (parentId: string) => {
-    return childCategories.filter((c) => c.parentId === parentId);
+    return childCategories
+      .filter((c) => c.parentId === parentId)
+      .sort(sortByOrderThenName);
   };
 
   return (
@@ -51,9 +61,6 @@ export default async function CategoriesPage() {
               <h1 className="text-3xl lg:text-4xl font-extrabold tracking-tight text-foreground">
                 All Categories
               </h1>
-              <p className="text-muted-foreground mt-1 text-sm md:text-base">
-                Browse our curated departments and discover top-tier gear.
-              </p>
             </div>
           </div>
         </div>
@@ -92,17 +99,15 @@ export default async function CategoriesPage() {
                     </h2>
                     <span className="text-xs text-muted-foreground font-medium">
                       {subcategories.length > 0
-                        ? `${subcategories.length} ${subcategories.length === 1 ? 'subcategory' : 'subcategories'}${(parent.productCount ?? 0) > 0 ? ` · ${parent.productCount} products` : ''}`
-                        : (parent.productCount ?? 0) > 0
-                        ? `${parent.productCount} products`
-                        : 'Direct collection'}
+                        ? `${subcategories.length} ${subcategories.length === 1 ? 'subcategory' : 'subcategories'}${(parent.productCount ?? 0) > 0 ? ` · ${parent.productCount} ${(parent.productCount ?? 0) === 1 ? 'product' : 'products'}` : ''}`
+                        : `${parent.productCount ?? 0} ${(parent.productCount ?? 0) === 1 ? 'product' : 'products'}`}
                     </span>
                   </div>
                 </div>
 
                 {/* Subcategories List */}
                 <div className="p-5 flex-1 flex flex-col justify-between">
-                  {subcategories.length > 0 ? (
+                  {subcategories.length > 0 && (
                     <div className="space-y-1 mb-6">
                       <p className="text-xs uppercase font-semibold text-muted-foreground tracking-wider mb-2">
                         Subcategories
@@ -116,22 +121,15 @@ export default async function CategoriesPage() {
                             >
                               <span className="font-medium">{sub.name}</span>
                               <div className="flex items-center gap-2">
-                                {(sub.productCount ?? 0) > 0 && (
-                                  <span className="text-[11px] text-muted-foreground bg-muted px-2 py-0.5 rounded-full font-medium">
-                                    {sub.productCount}
-                                  </span>
-                                )}
+                                <span className="text-[11px] text-muted-foreground bg-muted px-2 py-0.5 rounded-full font-medium">
+                                  {sub.productCount ?? 0}
+                                </span>
                                 <ChevronRight className="w-4 h-4 text-muted-foreground group-hover/item:text-primary group-hover/item:translate-x-0.5 transition-all" />
                               </div>
                             </Link>
                           </li>
                         ))}
                       </ul>
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-2 text-xs text-muted-foreground py-4 mb-4">
-                      <Tag className="w-4 h-4" />
-                      <span>Direct collection of products</span>
                     </div>
                   )}
 

@@ -2,9 +2,9 @@ import { Request, Response, NextFunction } from 'express';
 import { DB_POOL_MAX, DB_CONNECTION_TIMEOUT_MS } from '../db';
 import { withSingleConnection } from '../db/utils';
 import { products, categories } from '../db/schema';
-import { eq, sql, and, desc, asc, inArray } from 'drizzle-orm';
+import { eq, sql, and, or, desc, asc, inArray, notInArray, isNull } from 'drizzle-orm';
 import { redisClient } from '../lib/redis';
-import { getCatalogVersion, getCachedCategories } from '../lib/cache';
+import { getCatalogVersion, getCachedCategorySnapshot, type CachedCategorySnapshot } from '../lib/cache';
 import { computeCanonicalFacetsFromAggregates, type SqlAttributeFacetRow } from '../utils/attributeUtils';
 
 // Atomic fixed-window rate limiter + piggybacked catalog_version read in a single TLS round-trip.
@@ -195,18 +195,23 @@ export const searchProducts = async (req: Request, res: Response) => {
         if (!pendingSearch) {
             pendingSearch = (async () => {
                 try {
-                    // 3a. Load version-cached categories (shared with GET /catalog/categories; 0 DB queries on hit)
+                    // 3a. Load version-cached category snapshot (shared with GET /catalog/categories; 0 DB queries on hit)
                     //     and check the independent facet/price-range Redis cache before touching PostgreSQL (H1).
-                    const [allCategories, cachedFacetRaw] = await Promise.all([
-                        getCachedCategories(catalogVersion).catch((err) => {
+                    let categoriesLoaded = true;
+                    const [categorySnapshot, cachedFacetRaw] = await Promise.all([
+                        getCachedCategorySnapshot(catalogVersion).catch((err) => {
                             console.error('Error loading cached categories:', err);
-                            return [];
+                            categoriesLoaded = false;
+                            return { categories: [], inactiveCategoryIds: [] } as CachedCategorySnapshot;
                         }),
                         redisClient.get(facetCacheKey).catch((err) => {
                             console.error('Facet cache read failed (falling back to SQL):', err);
                             return null;
                         }),
                     ]);
+
+                    const allCategories = categorySnapshot.categories;
+                    const inactiveCategoryIds = categorySnapshot.inactiveCategoryIds;
 
                     let cachedFacetBundle: CachedFacetBundle | null = null;
                     if (cachedFacetRaw) {
@@ -219,16 +224,33 @@ export const searchProducts = async (req: Request, res: Response) => {
 
                     const categoryById = new Map(allCategories.map((c) => [c.id, c]));
 
-                    // 3b. Resolve Category & Subcategory Hierarchy from cached categories (0 DB queries)
+                    // 3b. Resolve Category & Subcategory Hierarchy from cached effectively-active categories (0 DB queries)
                     let currentCategoryMetadata: any = null;
                     let targetCategoryIds: string[] = [];
                     let subcategoryTarget: (typeof allCategories)[number] | null = null;
 
-                    if ((categoryId || categorySlug) && allCategories.length > 0) {
+                    if (categoryId || categorySlug) {
                         const target = allCategories.find((c) =>
                             (categoryId && c.id === categoryId) ||
                             (categorySlug && c.slug === categorySlug)
                         );
+
+                        // Requested category is either unknown or Draft (inactive / inactive parent) -> short-circuit cleanly
+                        if (!target && categoriesLoaded) {
+                            const notFoundPayload = {
+                                hits: [],
+                                totalHits: 0,
+                                totalPages: 0,
+                                currentPage: pageNum,
+                                categoryNotFound: true,
+                            };
+                            try {
+                                await redisClient.set(cacheKey, JSON.stringify(notFoundPayload), 'EX', 60);
+                            } catch (cacheWriteErr) {
+                                console.error('Search cache write failed (returning not-found result):', cacheWriteErr);
+                            }
+                            return notFoundPayload;
+                        }
 
                         if (target) {
                             const parent = target.parentId
@@ -237,7 +259,7 @@ export const searchProducts = async (req: Request, res: Response) => {
 
                             const directChildren = allCategories.filter((c) => c.parentId === target.id);
 
-                            // Collect target ID and all descendant subcategory IDs (BFS queue)
+                            // Collect target ID and all descendant active subcategory IDs (BFS queue)
                             const collectedIds = new Set<string>([target.id]);
                             const queue = [target.id];
                             while (queue.length > 0) {
@@ -254,14 +276,19 @@ export const searchProducts = async (req: Request, res: Response) => {
 
                             targetCategoryIds = Array.from(collectedIds);
 
+                            // Only accept subcategorySlug if it is a genuine active descendant of the current parent
                             if (subcategorySlug) {
-                                subcategoryTarget = allCategories.find((c) => c.slug === subcategorySlug) || null;
+                                const candidateSub = allCategories.find((c) => c.slug === subcategorySlug) || null;
+                                if (candidateSub && candidateSub.id !== target.id && collectedIds.has(candidateSub.id)) {
+                                    subcategoryTarget = candidateSub;
+                                }
                             }
 
                             currentCategoryMetadata = {
                                 id: target.id,
                                 name: target.name,
                                 slug: target.slug,
+                                displayOrder: target.displayOrder,
                                 parentId: parent?.id || null,
                                 parentName: parent?.name || null,
                                 parentSlug: parent?.slug || null,
@@ -269,13 +296,18 @@ export const searchProducts = async (req: Request, res: Response) => {
                                     id: ch.id,
                                     name: ch.name,
                                     slug: ch.slug,
+                                    displayOrder: ch.displayOrder,
                                 })),
                             };
                         }
                     }
 
                     // 3c. Build Shared Base Filters (used by facets, price bounds, and product listing)
-                    const baseFacetFilters = [eq(products.isActive, true)];
+                    const baseFacetFilters: any[] = [eq(products.isActive, true)];
+                    const excludeInactiveCategoriesFilter =
+                        inactiveCategoryIds.length > 0
+                            ? or(isNull(products.categoryId), notInArray(products.categoryId, inactiveCategoryIds))
+                            : null;
 
                     if (subcategoryTarget) {
                         baseFacetFilters.push(eq(products.categoryId, subcategoryTarget.id));
@@ -283,10 +315,15 @@ export const searchProducts = async (req: Request, res: Response) => {
                         baseFacetFilters.push(eq(products.categoryId, targetCategoryIds[0]!));
                     } else if (targetCategoryIds.length > 1) {
                         baseFacetFilters.push(inArray(products.categoryId, targetCategoryIds));
-                    } else if (categoryId) {
-                        baseFacetFilters.push(eq(products.categoryId, categoryId));
-                    } else if (categorySlug) {
-                        baseFacetFilters.push(eq(categories.slug, categorySlug));
+                    } else {
+                        if (categoryId) {
+                            baseFacetFilters.push(eq(products.categoryId, categoryId));
+                        } else if (categorySlug) {
+                            baseFacetFilters.push(eq(categories.slug, categorySlug));
+                        }
+                        if (excludeInactiveCategoriesFilter) {
+                            baseFacetFilters.push(excludeInactiveCategoriesFilter);
+                        }
                     }
 
                     if (normalizedQ) {
@@ -460,6 +497,7 @@ export const searchProducts = async (req: Request, res: Response) => {
                                 catFacetWhere = [
                                     eq(products.isActive, true),
                                     buildKeywordSearchCondition(normalizedQ),
+                                    ...(excludeInactiveCategoriesFilter ? [excludeInactiveCategoriesFilter] : []),
                                 ];
                             } else if (subcategoryTarget && targetCategoryIds.length > 1) {
                                 catFacetWhere = [
